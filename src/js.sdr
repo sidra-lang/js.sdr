@@ -1,0 +1,77 @@
+/// Official universal JavaScript / Web host interop library for Sidra (`js`).
+///
+/// Built with zero compiler modifications on Sidra's existing primitives:
+/// - `pub opaque data JsHandle(Int)` + `defer`-backed `withHandle` lifetime management;
+/// - WasmGC / JS `env.*` host imports (`host/js_bridge.mjs`);
+/// - Layer-3 algebraic effect `effect JsAsync` with formally verified continuation lifecycle (`js.kernel`);
+/// - Strongly-typed WebCrypto (`js.crypto`) and Web API wrappers (`js.web`).
+
+pub use js.kernel.{
+    handleNullRaw, handleGlobalRaw, handleFirstDynamicRaw,
+    isSentinelHandle, canDropHandle, nextHandleId,
+    liveCountAfterAlloc, liveCountAfterDrop,
+    CbState, CbIdle, CbPending, CbResolved, CbRejected, CbCancelled,
+    CbEvent, EvRegister, EvResolve, EvReject, EvCancel,
+    CbAction, ActStore, ActResumeOk, ActResumeErr, ActDiscontinue, ActIgnore,
+    cbIsSettled, cbNextState, cbAction, cbPendingDelta, nextCallbackId,
+    encodeBase64, decodeBase64,
+}
+
+pub use js.handle.{
+    JsHandle, jsNull, jsGlobalThis, handleRaw, handleFromRaw, isSentinel,
+    drop, withHandle, jsLiveCount,
+    JsVal, JsNullVal, JsBoolVal, JsIntVal, JsFloatVal, JsStrVal, JsBytesVal, JsHandleVal,
+    fromJsVal,
+    fromStr, toStr, fromInt, toInt, fromFloat, toFloat, fromBool, toBool, fromBytes, toBytes,
+    global, get, set, deleteProp, hasProp, typeofVal, isNullish,
+    setStr, setInt, setFloat, setBool, setBytes,
+    getStr, getInt, getFloat, getBool, getBytes,
+    objNew, arrNew, arrLen, arrGet, arrPush, arrPushStr, jsDeferred,
+    call, call0, call1, call2, call3, call4,
+    callFn, callFn0, callFn1,
+    newObj, new0, new1, new2,
+}
+
+pub use js.async.{
+    Promise, promiseFromHandle, promiseIntoHandle, promiseDrop,
+    promiseResolve, promiseReject,
+    JsAsync, await, awaitBorrow, awaitVoid, awaitStr, awaitBool, awaitInt, awaitBytes,
+    pendingAsyncCount, spawnAsync, cancelAsync,
+    sleepMs, promiseAll, promiseRace,
+}
+
+pub use js.crypto.{
+    CryptoKey, CryptoKeyPair,
+    cryptoKeyHandle, cryptoKeyDrop, withCryptoKey,
+    cryptoKeyPairDrop, withCryptoKeyPair,
+    getRandomBytes, sha256,
+    generateEd25519, signEd25519, verifyEd25519, importRawEd25519PublicKey,
+    generateX25519, deriveBitsX25519, importRawX25519PublicKey, exportRawKey,
+    importRawAesGcmKey, aesGcmEncrypt, aesGcmDecrypt,
+}
+
+pub use js.web.{
+    TimerId, setTimeout, clearTimeout,
+    EventTarget, EventSubscription,
+    eventTargetNew, eventTargetFromHandle, eventTargetHandle, eventTargetDrop, withEventTarget,
+    onEvent, offEvent, dispatchCustomEvent, dispatchCustomEventStr,
+    AbortController, AbortSignal,
+    abortControllerNew, abortControllerHandle, abortControllerDrop, withAbortController,
+    abortControllerSignal, abortControllerAbort, abortControllerAbortWithReason,
+    abortSignalHandle, abortSignalDrop, withAbortSignal,
+    abortSignalAborted, abortSignalReason, abortSignalAsEventTarget,
+    FetchInit, FetchResponse,
+    responseHandle, responseDrop, withResponse,
+    fetch, fetchWith,
+    responseOk, responseStatus, responseStatusText, responseHeader, responseText, responseBytes,
+    WebSocket, webSocketNew, webSocketHandle, webSocketDrop, withWebSocket,
+    webSocketReadyState, webSocketSendText, webSocketSendBytes, webSocketClose, webSocketAsEventTarget,
+    RtcPeerConnection, RtcDataChannel,
+    rtcPeerConnectionNew, rtcPeerHandle, rtcPeerDrop, withRtcPeerConnection,
+    rtcCreateDataChannel, rtcCreateOffer, rtcCreateAnswer,
+    rtcSetLocalDescription, rtcSetRemoteDescription, rtcAddIceCandidate,
+    rtcConnectionState, rtcIceConnectionState, rtcClose, rtcPeerAsEventTarget,
+    rtcDataChannelHandle, rtcDataChannelFromHandle, rtcDataChannelDrop, withRtcDataChannel,
+    rtcDataChannelLabel, rtcDataChannelReadyState,
+    rtcDataChannelSendText, rtcDataChannelSendBytes, rtcDataChannelClose, rtcDataChannelAsEventTarget,
+}

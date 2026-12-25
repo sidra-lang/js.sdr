@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Check, Verify & E2E (linux-x86_64)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
+          sudo apt-get update
+          sudo apt-get install -y clang xz-utils curl unzip ca-certificates
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache Z3 5.3.3 binary
+        id: cache-z3
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/z3-5.3.3
+          key: z3-5.3.3-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Download Z3 5.3.3 binary (on cache miss)
+        if: steps.cache-z3.outputs.cache-hit != 'true'
+        run: |
+          Z3_VER="5.3.3"
+          Z3_DIR="z3-${Z3_VER}-x64-glibc-2.39"
+          TMP_Z3="$(mktemp -d)"
+          curl -fsSL --retry 3 \
+            "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VER}/${Z3_DIR}.zip" \
+            -o "$TMP_Z3/z3.zip"
+          unzip -q "$TMP_Z3/z3.zip" -d "$TMP_Z3"
+          mkdir -p "$HOME/.local/z3-${Z3_VER}/bin"
+          install -m 0755 "$TMP_Z3/${Z3_DIR}/bin/z3" "$HOME/.local/z3-${Z3_VER}/bin/z3"
+          rm -rf "$TMP_Z3"
+
+      - name: Add Z3 to PATH
+        run: echo "$HOME/.local/z3-5.3.3/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve Sidra compiler commit
+        id: sidra-rev
+        run: |
+          SHA="$(git ls-remote https://github.com/sidra-lang/sidra.sdr.git refs/heads/main | awk '{print $1}')"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Sidra toolchain
+        id: cache-sidra
+        uses: actions/cache@v4
+        with:
+          path: ~/.sidra
+          key: sidra-js-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sidra-rev.outputs.sha }}
+
+      - name: Build Sidra toolchain (on cache miss)
+        if: steps.cache-sidra.outputs.cache-hit != 'true'
+        run: |
+          SRC="$(mktemp -d)"
+          git init "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/sidra-lang/sidra.sdr.git "${{ steps.sidra-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          make -C "$SRC" runtime stage1 stage2
+          mkdir -p "$HOME/.sidra/bin" "$HOME/.sidra/lib"
+          cp "$SRC/build/sidra2" "$HOME/.sidra/bin/sidra"
+          cp "$SRC"/build/libsidra_*.a "$HOME/.sidra/lib/"
+          rm -rf "$SRC"
+
+      - name: Add Sidra to PATH
+        run: echo "$HOME/.sidra/bin" >> "$GITHUB_PATH"
+
+      - name: Check, docs, formal verification, unit tests & WasmGC/JS E2E
+        run: |
+          sidra --version
+          z3 --version
+          node -v
+          sidra check
+          sidra doc js >/dev/null
+          sidra doc js.async >/dev/null
+          sidra doc js.crypto >/dev/null
+          sidra doc js.web >/dev/null
+          sidra verify
+          sidra verify --protocol --induction verify/js_async_protocol.sdr
+          sidra test
+          (cd tests/e2e && sidra build --target wasm-gc)
+          node tests/e2e/run_e2e.mjs --wasm-gc
+          (cd tests/e2e && sidra build --target js)
+          node tests/e2e/run_e2e.mjs --js

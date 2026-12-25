@@ -1,0 +1,6 @@
+build/
+.sidra-cache/
+*.wasm
+*.js.map
+.DS_Store
+sidra.local.toml

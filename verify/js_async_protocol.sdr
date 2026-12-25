@@ -1,0 +1,146 @@
+// Unbounded protocol proof for `js.sdr` async continuation lifecycle & handle table invariants.
+//
+// Verified via:
+//   sidra verify --protocol --induction verify/js_async_protocol.sdr
+//
+// Proves for all unbounded execution traces (k-induction):
+//   1. An async continuation slot is resumed at most once (`resumeCount <= 1`).
+//   2. Resume and cancel/discontinue are mutually exclusive (`resumeCount + discontinueCount <= 1`).
+//   3. Settled slots (`CbResolved`, `CbRejected`, `CbCancelled`) never remain pending (`pendingCount == 0`)
+//      and never leak entries into the continuation table.
+//   4. Late Promise settlements after resolve/reject/cancel are safely ignored without modifying
+//      `resumeCount`, `discontinueCount`, or `pendingCount`.
+//   5. Dynamic handle allocation stays strictly above sentinel handles (`0`, `1`) and live handle
+//      accounting never underflows (`liveHandles >= 0`) even when sentinel handles are passed to `drop`.
+
+use js.kernel.{
+    CbState, CbIdle, CbPending, CbResolved, CbRejected, CbCancelled,
+    CbEvent, EvRegister, EvResolve, EvReject, EvCancel,
+    CbAction, ActStore, ActResumeOk, ActResumeErr, ActDiscontinue, ActIgnore,
+    cbIsSettled, cbNextState, cbAction, cbPendingDelta,
+    canDropHandle, nextHandleId, liveCountAfterAlloc, liveCountAfterDrop,
+}
+
+data JsAsyncProtocolState {
+    cbState: CbState,
+    pendingCount: Int,
+    resumeCount: Int,
+    discontinueCount: Int,
+    lateIgnored: Int,
+    nextHandle: Int,
+    liveHandles: Int,
+}
+
+def applyCbEvent(s: JsAsyncProtocolState, ev: CbEvent): JsAsyncProtocolState
+    requires s.lateIgnored < 9223372036854775807
+    requires s.resumeCount < 9223372036854775807
+    requires s.discontinueCount < 9223372036854775807
+= {
+    let act = cbAction(s.cbState, ev);
+    let nextSt = cbNextState(s.cbState, ev);
+    let delta = cbPendingDelta(s.cbState, ev);
+    let nextRes = match act {
+        ActResumeOk -> s.resumeCount + 1,
+        ActResumeErr -> s.resumeCount + 1,
+        _ -> s.resumeCount,
+    };
+    let nextDisc = match act {
+        ActDiscontinue -> s.discontinueCount + 1,
+        _ -> s.discontinueCount,
+    };
+    let nextLate = match act {
+        ActIgnore -> if (cbIsSettled(s.cbState)) s.lateIgnored + 1 else s.lateIgnored,
+        _ -> s.lateIgnored,
+    };
+    JsAsyncProtocolState {
+        cbState: nextSt,
+        pendingCount: s.pendingCount + delta,
+        resumeCount: nextRes,
+        discontinueCount: nextDisc,
+        lateIgnored: nextLate,
+        nextHandle: s.nextHandle,
+        liveHandles: s.liveHandles,
+    }
+}
+
+def protocolInit(): JsAsyncProtocolState = JsAsyncProtocolState {
+    cbState: CbIdle,
+    pendingCount: 0,
+    resumeCount: 0,
+    discontinueCount: 0,
+    lateIgnored: 0,
+    nextHandle: 2,
+    liveHandles: 0,
+}
+
+// --- Async continuation lifecycle steps ---
+
+def protocolStep_register(s: JsAsyncProtocolState): JsAsyncProtocolState
+    requires s.cbState == CbIdle
+    requires s.lateIgnored < 9223372036854775807
+    requires s.resumeCount < 9223372036854775807
+    requires s.discontinueCount < 9223372036854775807
+= applyCbEvent(s, EvRegister)
+
+def protocolStep_resolve(s: JsAsyncProtocolState): JsAsyncProtocolState
+    requires s.lateIgnored < 9223372036854775807
+    requires s.resumeCount < 9223372036854775807
+    requires s.discontinueCount < 9223372036854775807
+= applyCbEvent(s, EvResolve)
+
+def protocolStep_reject(s: JsAsyncProtocolState): JsAsyncProtocolState
+    requires s.lateIgnored < 9223372036854775807
+    requires s.resumeCount < 9223372036854775807
+    requires s.discontinueCount < 9223372036854775807
+= applyCbEvent(s, EvReject)
+
+def protocolStep_cancel(s: JsAsyncProtocolState): JsAsyncProtocolState
+    requires s.lateIgnored < 9223372036854775807
+    requires s.resumeCount < 9223372036854775807
+    requires s.discontinueCount < 9223372036854775807
+= applyCbEvent(s, EvCancel)
+
+// --- Dynamic JS handle table steps ---
+
+def protocolStep_allocHandle(s: JsAsyncProtocolState): JsAsyncProtocolState
+    requires s.nextHandle < 9223372036854775807
+    requires s.liveHandles < 9223372036854775807
+= JsAsyncProtocolState {
+    cbState: s.cbState,
+    pendingCount: s.pendingCount,
+    resumeCount: s.resumeCount,
+    discontinueCount: s.discontinueCount,
+    lateIgnored: s.lateIgnored,
+    nextHandle: nextHandleId(s.nextHandle),
+    liveHandles: liveCountAfterAlloc(s.liveHandles),
+}
+
+def protocolStep_dropHandle(s: JsAsyncProtocolState, raw: Int): JsAsyncProtocolState
+    requires canDropHandle(raw) ==> s.liveHandles > 0
+= JsAsyncProtocolState {
+    cbState: s.cbState,
+    pendingCount: s.pendingCount,
+    resumeCount: s.resumeCount,
+    discontinueCount: s.discontinueCount,
+    lateIgnored: s.lateIgnored,
+    nextHandle: s.nextHandle,
+    liveHandles: liveCountAfterDrop(s.liveHandles, raw),
+}
+
+def protocolInvariant(s: JsAsyncProtocolState): Bool =
+    s.pendingCount >= 0
+    && s.pendingCount <= 1
+    && s.resumeCount >= 0
+    && s.resumeCount <= 1
+    && s.discontinueCount >= 0
+    && s.discontinueCount <= 1
+    && (s.resumeCount + s.discontinueCount <= 1)
+    && s.lateIgnored >= 0
+    && (s.cbState == CbIdle ==> (s.pendingCount == 0 && s.resumeCount == 0 && s.discontinueCount == 0))
+    && (s.cbState == CbPending ==> (s.pendingCount == 1 && s.resumeCount == 0 && s.discontinueCount == 0))
+    && ((s.cbState == CbResolved || s.cbState == CbRejected) ==> (s.pendingCount == 0 && s.resumeCount == 1 && s.discontinueCount == 0))
+    && (s.cbState == CbCancelled ==> (s.pendingCount == 0 && s.resumeCount == 0 && s.discontinueCount == 1))
+    && s.nextHandle >= 2
+    && s.liveHandles >= 0
+
+def main(): Void = ()

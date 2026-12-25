@@ -1,0 +1,351 @@
+// End-to-end WasmGC integration test for `sidra-lang/js.sdr`.
+//
+// Exercises:
+//   1. Multi-step sequential `effect JsAsync` (`await`, `sleepMs`, `Err` rejection,
+//      `promiseAll`, `promiseRace`, and `cancelAsync` with `defer` cleanup);
+//   2. Real WebCrypto (`getRandomBytes`, `sha256`, Ed25519 sign/verify, X25519 ECDH,
+//      AES-128-GCM encrypt/decrypt round-trip & tampered AAD rejection);
+//   3. Events & AbortController (`EventTarget`, `CustomEvent`, `onEvent`/`offEvent`,
+//      `AbortController`/`AbortSignal`, `setTimeout`/`clearTimeout`);
+//   4. Strict zero handle leak assertion (`jsLiveCount() == 0` and `pendingAsyncCount() == 0`).
+
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesSet, bytesPushByte, bytesSlice, bytesFromString}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strContains}
+use js.{
+    JsHandle, jsNull, jsGlobalThis, isSentinel, drop, withHandle, jsLiveCount,
+    fromStr, toStr, fromInt, toInt, fromFloat, toFloat, fromBool, toBool, fromBytes, toBytes,
+    objNew, setStr, getStr, hasProp, deleteProp, typeofVal, isNullish,
+    Promise, promiseResolve, promiseReject,
+    JsAsync, await, awaitInt, awaitStr,
+    pendingAsyncCount, spawnAsync, cancelAsync,
+    sleepMs, promiseAll, promiseRace,
+    CryptoKey, CryptoKeyPair, cryptoKeyDrop, cryptoKeyPairDrop,
+    getRandomBytes, sha256,
+    generateEd25519, signEd25519, verifyEd25519, importRawEd25519PublicKey,
+    generateX25519, deriveBitsX25519, importRawX25519PublicKey, exportRawKey,
+    importRawAesGcmKey, aesGcmEncrypt, aesGcmDecrypt,
+    setTimeout, clearTimeout,
+    eventTargetNew, eventTargetDrop, onEvent, offEvent, dispatchCustomEventStr,
+    abortControllerNew, abortControllerDrop, abortControllerSignal,
+    abortControllerAbortWithReason, abortSignalDrop,
+    abortSignalAborted, abortSignalReason, abortSignalAsEventTarget,
+    encodeBase64,
+}
+
+def gDone: Cell Bool = cell false
+def gOk: Cell Bool = cell false
+def gReport: Cell String = cell ""
+
+def failMsg(msg: String): Result Void String = Err(msg)
+
+def checkCond(label: String, cond: Bool): Result Void String =
+    if (cond) Ok(()) else failMsg("assertion failed: " + label)
+
+def bytesEq(a: Bytes, b: Bytes): Bool = {
+    let na = bytesLen(a);
+    let nb = bytesLen(b);
+    if (na != nb) {
+        false
+    } else {
+        let ok = cell true;
+        let i = cell 0;
+        while (@i < na && @ok) {
+            if (bytesGet(a, @i) != bytesGet(b, @i)) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+}
+
+// ============================================================================
+// 1. Core handles, conversions, and zero-leak `withHandle`
+// ============================================================================
+
+def testCoreHandles(): Result Void String = {
+    let n0 = jsNull();
+    let g0 = jsGlobalThis();
+    checkCond("null is sentinel", isSentinel(n0))?;
+    checkCond("global is sentinel", isSentinel(g0))?;
+    checkCond("null isNullish", isNullish(n0))?;
+    checkCond("global not nullish", !isNullish(g0))?;
+    // Dropping sentinels must be safe no-ops
+    drop(n0);
+    drop(g0);
+
+    let objResult = withHandle(objNew(), o -> {
+        setStr(o, "greeting", "sidra-js");
+        let has1 = hasProp(o, "greeting");
+        let val1 = getStr(o, "greeting");
+        let del1 = deleteProp(o, "greeting");
+        let has2 = hasProp(o, "greeting");
+        let ty = typeofVal(o);
+        has1 && val1 == "sidra-js" && del1 && !has2 && ty == "object"
+    });
+    checkCond("object ops", objResult)?;
+
+    let primOk = withHandle(fromInt(123456), hi ->
+        withHandle(fromFloat(3.5), hf ->
+            withHandle(fromBool(true), hb ->
+                withHandle(fromStr("hello"), hs ->
+                    toInt(hi) == 123456 && toFloat(hf) == 3.5 && toBool(hb) && toStr(hs) == "hello"
+                )
+            )
+        )
+    );
+    checkCond("primitives round-trip", primOk)?;
+
+    let rawIn = bytesNew();
+    bytesPushByte(rawIn, 0);
+    bytesPushByte(rawIn, 1);
+    bytesPushByte(rawIn, 127);
+    bytesPushByte(rawIn, 128);
+    bytesPushByte(rawIn, 254);
+    bytesPushByte(rawIn, 255);
+    let rawOut = withHandle(fromBytes(rawIn), toBytes);
+    checkCond("bytes round-trip", bytesEq(rawIn, rawOut))?;
+    checkCond("core handles zero leak", jsLiveCount() == 0)?;
+    Ok(())
+}
+
+// ============================================================================
+// 2. Multi-step `effect JsAsync`: await, sleepMs, rejection, promiseAll/Race, cancel
+// ============================================================================
+
+def testAsyncFlow(): Result Void String / JsAsync = {
+    // 2a. Nested/sequential awaits
+    let v1 = withHandle(fromInt(21), h -> promiseResolve(h));
+    let n1 = awaitInt(v1)?;
+    let v2 = withHandle(fromInt(n1 * 2), h -> promiseResolve(h));
+    let n2 = awaitInt(v2)?;
+    checkCond("sequential await 21*2==42", n2 == 42)?;
+
+    // 2b. sleepMs suspension & resumption
+    sleepMs(15)?;
+    sleepMs(10)?;
+
+    // 2c. Promise rejection captured as Err
+    let rejRes = awaitStr(promiseReject("expected-rejection-42"));
+    let rejOk = match rejRes {
+        Ok(_) -> false,
+        Err(msg) -> strContains(msg, "expected-rejection-42"),
+    };
+    checkCond("promise rejection caught", rejOk)?;
+
+    // 2d. promiseAll
+    let p1 = withHandle(fromInt(10), promiseResolve);
+    let p2 = withHandle(fromInt(20), promiseResolve);
+    let p3 = withHandle(fromInt(30), promiseResolve);
+    let allHandles = promiseAll([p1, p2, p3])?;
+    let sum = cell 0;
+    for h in allHandles {
+        sum <- @sum + toInt(h);
+        drop(h)
+    };
+    checkCond("promiseAll sum == 60", @sum == 60)?;
+
+    // 2e. promiseRace
+    let r1 = withHandle(fromStr("winner"), promiseResolve);
+    let r2 = withHandle(fromStr("second"), promiseResolve);
+    let winnerH = promiseRace([r1, r2])?;
+    let winner = toStr(winnerH);
+    drop(winnerH);
+    checkCond("promiseRace winner", winner == "winner")?;
+
+    // 2f. cancelAsync unwinds defer drop(...) deterministically
+    let cleaned = cell false;
+    let tid = spawnAsync(() -> {
+        let tmp = fromStr("held-during-sleep");
+        defer {
+            drop(tmp);
+            cleaned <- true
+        };
+        let _ = sleepMs(5000);
+        ()
+    });
+    let didCancel = cancelAsync(tid);
+    checkCond("cancelAsync returned true", didCancel)?;
+    checkCond("cancelAsync ran defer cleanup", @cleaned)?;
+
+    checkCond("async flow zero leak", jsLiveCount() == 0)?;
+    Ok(())
+}
+
+// ============================================================================
+// 3. Real WebCrypto: CSPRNG, SHA-256, Ed25519, X25519 ECDH, AES-128-GCM
+// ============================================================================
+
+def testWebCrypto(): Result Void String / JsAsync = {
+    // 3a. CSPRNG
+    let rnd = getRandomBytes(32);
+    checkCond("getRandomBytes len 32", bytesLen(rnd) == 32)?;
+    let anyNonZero = cell false;
+    let ri = cell 0;
+    while (@ri < 32) {
+        if (bytesGet(rnd, @ri) != 0) anyNonZero <- true;
+        ri <- @ri + 1
+    };
+    checkCond("getRandomBytes non-zero", @anyNonZero)?;
+
+    // 3b. SHA-256("abc") == ba7816bf... == ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=
+    let digest = sha256(bytesFromString("abc"))?;
+    checkCond("sha256 len 32", bytesLen(digest) == 32)?;
+    checkCond("sha256 known vector", encodeBase64(digest) == "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")?;
+
+    // 3c. Ed25519 generate -> export -> import -> sign -> verify (valid & tampered)
+    let edPair = generateEd25519(true)?;
+    defer cryptoKeyPairDrop(edPair);
+    let edPubRaw = exportRawKey(edPair.publicKey)?;
+    checkCond("ed25519 pubkey 32B", bytesLen(edPubRaw) == 32)?;
+    let importedEdPub = importRawEd25519PublicKey(edPubRaw)?;
+    defer cryptoKeyDrop(importedEdPub);
+
+    let msg = bytesFromString("sidra-js-ed25519-payload");
+    let sig = signEd25519(edPair.privateKey, msg)?;
+    checkCond("ed25519 sig 64B", bytesLen(sig) == 64)?;
+    let valid1 = verifyEd25519(edPair.publicKey, sig, msg)?;
+    let valid2 = verifyEd25519(importedEdPub, sig, msg)?;
+    checkCond("ed25519 verify own key", valid1)?;
+    checkCond("ed25519 verify imported key", valid2)?;
+
+    let tampered = bytesSlice(msg, 0, bytesLen(msg));
+    bytesSet(tampered, 0, bytesGet(tampered, 0) ^ 1);
+    let invalid = verifyEd25519(importedEdPub, sig, tampered)?;
+    checkCond("ed25519 rejects tampered msg", !invalid)?;
+
+    // 3d. X25519 ECDH key agreement (Alice & Bob derive identical 256-bit secret)
+    let alice = generateX25519(true)?;
+    defer cryptoKeyPairDrop(alice);
+    let bob = generateX25519(true)?;
+    defer cryptoKeyPairDrop(bob);
+
+    let bobPubRaw = exportRawKey(bob.publicKey)?;
+    checkCond("x25519 pubkey 32B", bytesLen(bobPubRaw) == 32)?;
+    let bobPubImported = importRawX25519PublicKey(bobPubRaw)?;
+    defer cryptoKeyDrop(bobPubImported);
+
+    let sharedAlice = deriveBitsX25519(alice.privateKey, bobPubImported, 256)?;
+    let sharedBob = deriveBitsX25519(bob.privateKey, alice.publicKey, 256)?;
+    checkCond("x25519 shared 32B", bytesLen(sharedAlice) == 32)?;
+    checkCond("x25519 shared secrets match", bytesEq(sharedAlice, sharedBob))?;
+
+    // 3e. AES-128-GCM encrypt/decrypt round-trip + AAD authentication check
+    let aesKeyRaw = bytesSlice(sharedAlice, 0, 16);
+    let aesKey = importRawAesGcmKey(aesKeyRaw, false)?;
+    defer cryptoKeyDrop(aesKey);
+    let iv = getRandomBytes(12);
+    let aad = bytesFromString("loom-p2p-frame-v1");
+    let plaintext = bytesFromString("hello zero-compiler-change WebCrypto from Sidra WasmGC!");
+
+    let ct = aesGcmEncrypt(aesKey, iv, Some(aad), plaintext)?;
+    checkCond("aes-gcm ct len == pt + 16", bytesLen(ct) == bytesLen(plaintext) + 16)?;
+    let ptOut = aesGcmDecrypt(aesKey, iv, Some(aad), ct)?;
+    checkCond("aes-gcm decrypt matches plaintext", bytesEq(plaintext, ptOut))?;
+
+    let badAad = bytesFromString("wrong-aad");
+    let badRes = aesGcmDecrypt(aesKey, iv, Some(badAad), ct);
+    let rejectedBadAad = match badRes { Ok(_) -> false, Err(_) -> true };
+    checkCond("aes-gcm rejects wrong AAD", rejectedBadAad)?;
+    Ok(())
+}
+
+// ============================================================================
+// 4. EventTarget, CustomEvent, AbortController, and Timers
+// ============================================================================
+
+def testEventsAndAbort(): Result Void String / JsAsync = {
+    // 4a. EventTarget + CustomEvent + offEvent
+    let target = eventTargetNew();
+    defer eventTargetDrop(target);
+
+    let evCount = cell 0;
+    let lastDetail = cell "";
+    let sub = onEvent(target, "ping", ev -> {
+        evCount <- @evCount + 1;
+        lastDetail <- getStr(ev, "detail")
+    });
+    let _ = dispatchCustomEventStr(target, "ping", "first");
+    let _ = dispatchCustomEventStr(target, "ping", "second");
+    checkCond("event fired twice", @evCount == 2)?;
+    checkCond("event detail captured", @lastDetail == "second")?;
+
+    offEvent(sub);
+    let _ = dispatchCustomEventStr(target, "ping", "third");
+    checkCond("offEvent unsubscribed", @evCount == 2 && @lastDetail == "second")?;
+
+    // 4b. AbortController + AbortSignal + "abort" listener
+    let ctrl = abortControllerNew();
+    defer abortControllerDrop(ctrl);
+    let sig = abortControllerSignal(ctrl);
+    defer abortSignalDrop(sig);
+
+    checkCond("initially not aborted", !abortSignalAborted(sig))?;
+    let abortFired = cell 0;
+    let abortSub = onEvent(abortSignalAsEventTarget(sig), "abort", _ -> {
+        abortFired <- @abortFired + 1
+    });
+    abortControllerAbortWithReason(ctrl, "user-cancelled");
+    offEvent(abortSub);
+
+    checkCond("signal aborted true", abortSignalAborted(sig))?;
+    let reasonOk = match abortSignalReason(sig) {
+        Some(r) -> r == "user-cancelled",
+        None -> false,
+    };
+    checkCond("signal reason matches", reasonOk)?;
+    checkCond("abort event fired once", @abortFired == 1)?;
+
+    // 4c. setTimeout & clearTimeout
+    let firedA = cell false;
+    let firedB = cell false;
+    let tA = setTimeout(10, () -> { firedA <- true });
+    let tB = setTimeout(10, () -> { firedB <- true });
+    clearTimeout(tB);
+    let _ = tA;
+    sleepMs(35)?;
+    checkCond("active timer fired", @firedA)?;
+    checkCond("cleared timer did not fire", !@firedB)?;
+    Ok(())
+}
+
+def runAll(): Result Void String / JsAsync = {
+    testCoreHandles()?;
+    testAsyncFlow()?;
+    testWebCrypto()?;
+    checkCond("post-crypto zero leak", jsLiveCount() == 0)?;
+    testEventsAndAbort()?;
+    checkCond("post-events zero leak", jsLiveCount() == 0)?;
+    Ok(())
+}
+
+pub def run_e2e(): Void = {
+    gDone <- false;
+    gOk <- false;
+    gReport <- "";
+    let _ = spawnAsync(() -> {
+        match runAll() {
+            Ok(()) -> {
+                let live = jsLiveCount();
+                let pend = pendingAsyncCount();
+                if (live == 0 && pend == 0) {
+                    gOk <- true;
+                    gReport <- "ALL E2E PASSED (jsLiveCount=0, pendingAsyncCount=0)"
+                } else {
+                    gOk <- false;
+                    gReport <- "LEAK DETECTED: jsLiveCount=" + intToStr(live) + ", pendingAsyncCount=" + intToStr(pend)
+                }
+            },
+            Err(e) -> {
+                gOk <- false;
+                gReport <- "ERROR: " + e + " (jsLiveCount=" + intToStr(jsLiveCount()) + ")"
+            },
+        };
+        gDone <- true
+    });
+    ()
+}
+
+pub def e2e_done(): Bool = @gDone
+pub def e2e_ok(): Bool = @gOk
+pub def e2e_report(): String = @gReport

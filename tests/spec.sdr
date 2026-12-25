@@ -1,0 +1,167 @@
+// Native unit test suite for `js.sdr` (`js.kernel` invariants, state machine, Base64 codec).
+
+use sys.io.eprintLn
+use sys.proc.exit
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesFromString, bytesToString}
+use std.str.intToStr
+use js.kernel.{
+    handleNullRaw, handleGlobalRaw, handleFirstDynamicRaw,
+    isSentinelHandle, canDropHandle, nextHandleId,
+    liveCountAfterAlloc, liveCountAfterDrop,
+    CbState, CbIdle, CbPending, CbResolved, CbRejected, CbCancelled,
+    CbEvent, EvRegister, EvResolve, EvReject, EvCancel,
+    CbAction, ActStore, ActResumeOk, ActResumeErr, ActDiscontinue, ActIgnore,
+    cbIsSettled, cbNextState, cbAction, cbPendingDelta, nextCallbackId,
+    b64DecodeChar, b64EncodeByte, b64DecodedBound,
+    encodeBase64, decodeBase64,
+}
+
+def assertTrue(label: String, cond: Bool): Void =
+    if (cond) ()
+    else {
+        eprintLn("FAIL [" + label + "]");
+        exit(1)
+    }
+
+def assertEqInt(label: String, expected: Int, actual: Int): Void =
+    if (expected == actual) ()
+    else {
+        eprintLn("FAIL [" + label + "]: expected " + intToStr(expected) + ", got " + intToStr(actual));
+        exit(1)
+    }
+
+def assertEqStr(label: String, expected: String, actual: String): Void =
+    if (expected == actual) ()
+    else {
+        eprintLn("FAIL [" + label + "]: expected '" + expected + "', got '" + actual + "'");
+        exit(1)
+    }
+
+def testHandleKernel(): Void = {
+    assertEqInt("null sentinel", 0, handleNullRaw);
+    assertEqInt("global sentinel", 1, handleGlobalRaw);
+    assertEqInt("first dynamic", 2, handleFirstDynamicRaw);
+
+    assertTrue("neg sentinel", isSentinelHandle(-1));
+    assertTrue("null is sentinel", isSentinelHandle(0));
+    assertTrue("global is sentinel", isSentinelHandle(1));
+    assertTrue("2 not sentinel", !isSentinelHandle(2));
+
+    assertTrue("cannot drop -5", !canDropHandle(-5));
+    assertTrue("cannot drop 0", !canDropHandle(0));
+    assertTrue("cannot drop 1", !canDropHandle(1));
+    assertTrue("can drop 2", canDropHandle(2));
+    assertTrue("can drop 99", canDropHandle(99));
+
+    assertEqInt("nextHandleId(2)", 3, nextHandleId(2));
+    assertEqInt("nextHandleId(41)", 42, nextHandleId(41));
+
+    let live = cell 0;
+    live <- liveCountAfterAlloc(@live);
+    assertEqInt("alloc 1", 1, @live);
+    live <- liveCountAfterAlloc(@live);
+    assertEqInt("alloc 2", 2, @live);
+    // Dropping sentinels must not change live count
+    live <- liveCountAfterDrop(@live, 0);
+    live <- liveCountAfterDrop(@live, 1);
+    assertEqInt("drop sentinels noop", 2, @live);
+    // Dropping dynamic handles decrements live count to 0
+    live <- liveCountAfterDrop(@live, 2);
+    live <- liveCountAfterDrop(@live, 3);
+    assertEqInt("drop dynamics to zero", 0, @live)
+}
+
+def testAsyncStateMachine(): Void = {
+    assertTrue("idle not settled", !cbIsSettled(CbIdle));
+    assertTrue("pending not settled", !cbIsSettled(CbPending));
+    assertTrue("resolved settled", cbIsSettled(CbResolved));
+    assertTrue("rejected settled", cbIsSettled(CbRejected));
+    assertTrue("cancelled settled", cbIsSettled(CbCancelled));
+
+    // Register -> Resolve -> late Resolve/Reject/Cancel ignored
+    assertTrue("idle+reg action", cbAction(CbIdle, EvRegister) == ActStore);
+    assertEqInt("idle+reg delta", 1, cbPendingDelta(CbIdle, EvRegister));
+    let s1 = cbNextState(CbIdle, EvRegister);
+    assertTrue("idle+reg state", s1 == CbPending);
+
+    assertTrue("pending+res action", cbAction(s1, EvResolve) == ActResumeOk);
+    assertEqInt("pending+res delta", -1, cbPendingDelta(s1, EvResolve));
+    let s2 = cbNextState(s1, EvResolve);
+    assertTrue("pending+res state", s2 == CbResolved);
+
+    assertTrue("late resolve ignored", cbAction(s2, EvResolve) == ActIgnore);
+    assertTrue("late reject ignored", cbAction(s2, EvReject) == ActIgnore);
+    assertTrue("late cancel ignored", cbAction(s2, EvCancel) == ActIgnore);
+    assertEqInt("late resolve delta", 0, cbPendingDelta(s2, EvResolve));
+    assertTrue("resolved stays resolved", cbNextState(s2, EvCancel) == CbResolved);
+
+    // Pending -> Reject
+    assertTrue("pending+rej action", cbAction(CbPending, EvReject) == ActResumeErr);
+    let sr = cbNextState(CbPending, EvReject);
+    assertTrue("pending+rej state", sr == CbRejected);
+    assertTrue("rejected late resolve ignored", cbAction(sr, EvResolve) == ActIgnore);
+
+    // Pending -> Cancel -> late settlement ignored
+    assertTrue("pending+cancel action", cbAction(CbPending, EvCancel) == ActDiscontinue);
+    assertEqInt("pending+cancel delta", -1, cbPendingDelta(CbPending, EvCancel));
+    let sc = cbNextState(CbPending, EvCancel);
+    assertTrue("pending+cancel state", sc == CbCancelled);
+    assertTrue("cancelled late resolve ignored", cbAction(sc, EvResolve) == ActIgnore);
+    assertTrue("cancelled late reject ignored", cbAction(sc, EvReject) == ActIgnore);
+    assertTrue("cancelled stays cancelled", cbNextState(sc, EvResolve) == CbCancelled);
+
+    // Idle ignores unexpected settlements
+    assertTrue("idle+res ignored", cbAction(CbIdle, EvResolve) == ActIgnore);
+    assertTrue("idle+rej ignored", cbAction(CbIdle, EvReject) == ActIgnore);
+    assertTrue("idle+cancel ignored", cbAction(CbIdle, EvCancel) == ActIgnore);
+
+    assertEqInt("nextCallbackId(1)", 2, nextCallbackId(1))
+}
+
+def testBase64Codec(): Void = {
+    // RFC 4648 test vectors
+    assertEqStr("b64 empty", "", encodeBase64(bytesFromString("")));
+    assertEqStr("b64 f", "Zg==", encodeBase64(bytesFromString("f")));
+    assertEqStr("b64 fo", "Zm8=", encodeBase64(bytesFromString("fo")));
+    assertEqStr("b64 foo", "Zm9v", encodeBase64(bytesFromString("foo")));
+    assertEqStr("b64 foob", "Zm9vYg==", encodeBase64(bytesFromString("foob")));
+    assertEqStr("b64 fooba", "Zm9vYmE=", encodeBase64(bytesFromString("fooba")));
+    assertEqStr("b64 foobar", "Zm9vYmFy", encodeBase64(bytesFromString("foobar")));
+
+    assertEqStr("dec empty", "", bytesToString(decodeBase64("")));
+    assertEqStr("dec f", "f", bytesToString(decodeBase64("Zg==")));
+    assertEqStr("dec fo", "fo", bytesToString(decodeBase64("Zm8=")));
+    assertEqStr("dec foo", "foo", bytesToString(decodeBase64("Zm9v")));
+    assertEqStr("dec foobar", "foobar", bytesToString(decodeBase64("Zm9vYmFy")));
+
+    // Full 0..255 binary round-trip (including NUL and high bytes)
+    let allBytes = bytesNew();
+    let i = cell 0;
+    while (@i < 256) {
+        bytesPushByte(allBytes, @i);
+        i <- @i + 1
+    };
+    let enc = encodeBase64(allBytes);
+    let dec = decodeBase64(enc);
+    assertEqInt("all 256 len", 256, bytesLen(dec));
+    let j = cell 0;
+    while (@j < 256) {
+        assertEqInt("all 256 byte", @j, bytesGet(dec, @j));
+        j <- @j + 1
+    };
+
+    assertEqInt("b64DecodeChar A", 0, b64DecodeChar(65));
+    assertEqInt("b64DecodeChar +", 62, b64DecodeChar(43));
+    assertEqInt("b64DecodeChar /", 63, b64DecodeChar(47));
+    assertEqInt("b64DecodeChar =", -1, b64DecodeChar(61));
+    assertEqInt("b64EncodeByte 0", 65, b64EncodeByte(0));
+    assertEqInt("b64EncodeByte 63", 47, b64EncodeByte(63));
+    assertEqInt("b64DecodedBound 8", 6, b64DecodedBound(8))
+}
+
+def main(): Void = {
+    testHandleKernel();
+    testAsyncStateMachine();
+    testBase64Codec();
+    printLn("PASS: js.sdr native kernel & codec specs")
+}

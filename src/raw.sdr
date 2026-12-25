@@ -1,0 +1,42 @@
+/// Low-level WasmGC / JS `env.*` host import bindings (`js.raw`).
+///
+/// Backed by `host/js_bridge.mjs` (`createJsBridge()`). Application code should use
+/// the typed wrappers in `js`, `js.async`, `js.crypto`, and `js.web`.
+
+pub extern "js_global" def rawJsGlobal(name: String): Int
+pub extern "js_get" def rawJsGet(h: Int, prop: String): Int
+pub extern "js_set" def rawJsSet(h: Int, prop: String, valH: Int): Void
+pub extern "js_delete" def rawJsDelete(h: Int, prop: String): Bool
+pub extern "js_has" def rawJsHas(h: Int, prop: String): Bool
+pub extern "js_typeof" def rawJsTypeof(h: Int): String
+pub extern "js_is_nullish" def rawJsIsNullish(h: Int): Bool
+
+pub extern "js_call" def rawJsCall(targetH: Int, method: String, argsH: MutArray Int): Int
+pub extern "js_new" def rawJsNew(ctorH: Int, argsH: MutArray Int): Int
+
+pub extern "js_from_str" def rawJsFromStr(s: String): Int
+pub extern "js_to_str" def rawJsToStr(h: Int): String
+pub extern "js_from_int" def rawJsFromInt(n: Int): Int
+pub extern "js_to_int" def rawJsToInt(h: Int): Int
+pub extern "js_from_float" def rawJsFromFloat(f: Float): Int
+pub extern "js_to_float" def rawJsToFloat(h: Int): Float
+pub extern "js_from_bool" def rawJsFromBool(b: Bool): Int
+pub extern "js_to_bool" def rawJsToBool(h: Int): Bool
+pub extern "js_from_bytes" def rawJsFromBytes(buf: MutArray Char): Int
+pub extern "js_to_bytes" def rawJsToBytes(h: Int): String
+
+pub extern "js_obj_new" def rawJsObjNew(): Int
+pub extern "js_arr_new" def rawJsArrNew(): Int
+pub extern "js_arr_len" def rawJsArrLen(h: Int): Int
+pub extern "js_arr_get" def rawJsArrGet(h: Int, idx: Int): Int
+pub extern "js_arr_push" def rawJsArrPush(h: Int, valH: Int): Void
+
+pub extern "js_deferred" def rawJsDeferred(): Int
+pub extern "js_await" def rawJsAwait(promiseH: Int, cbId: Int): Void
+pub extern "js_on" def rawJsOn(targetH: Int, event: String, cbId: Int): Void
+pub extern "js_off" def rawJsOff(cbId: Int): Void
+pub extern "js_set_timeout" def rawJsSetTimeout(delayMs: Int, cbId: Int): Int
+pub extern "js_clear_timeout" def rawJsClearTimeout(timerId: Int): Void
+
+pub extern "js_drop" def rawJsDrop(h: Int): Void
+pub extern "js_live_count" def rawJsLiveCount(): Int

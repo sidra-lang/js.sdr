@@ -1,0 +1,261 @@
+/// Formally verified pure kernel for `js.sdr` (`js.kernel`).
+///
+/// Single source of truth for:
+/// - JS handle sentinel classification, drop legality, ID allocation, and live-count accounting;
+/// - Async continuation / callback lifecycle state transitions (single-shot resume & cancel safety);
+/// - Base64 character classification and binary buffer encoding/decoding for WasmGC byte bridging.
+///
+/// Every `verified def` here is called directly by `js`, `js.async`, and `js.web` hot paths.
+
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesLen, bytesGet, bytesPushByte, bytesToString}
+
+// ============================================================================
+// 1. JS Handle Sentinel, Allocation & Live-Count Invariants
+// ============================================================================
+
+/// Reserved handle ID representing JS `null` / `undefined`.
+pub def handleNullRaw: Int = 0
+
+/// Reserved handle ID representing `globalThis`.
+pub def handleGlobalRaw: Int = 1
+
+/// First dynamically allocated JS object handle ID.
+pub def handleFirstDynamicRaw: Int = 2
+
+/// Returns `true` if `raw` is a reserved sentinel handle (`0 = null/undefined`, `1 = globalThis`)
+/// or an invalid negative handle that must never be freed.
+pub verified def isSentinelHandle(raw: Int): Bool
+    ensures res -> res <==> raw <= 1
+= raw <= 1
+
+/// Returns `true` if `raw` is a dynamically allocated handle (`>= 2`) eligible for `js_drop`.
+pub verified def canDropHandle(raw: Int): Bool
+    ensures res -> res <==> !isSentinelHandle(raw)
+    ensures res -> res <==> raw >= 2
+= raw >= 2
+
+/// Allocates the next dynamic handle ID strictly above all sentinels without overflow.
+pub verified def nextHandleId(cur: Int): Int
+    requires cur >= 2 && cur < 9223372036854775807
+    ensures res -> res == cur + 1
+    ensures res -> res > cur
+    ensures res -> canDropHandle(res)
+    ensures res -> !isSentinelHandle(res)
+= cur + 1
+
+/// Computes the live dynamic handle count after allocating a dynamic handle.
+pub verified def liveCountAfterAlloc(live: Int): Int
+    requires live >= 0 && live < 9223372036854775807
+    ensures res -> res == live + 1
+    ensures res -> res > 0
+= live + 1
+
+/// Computes the live dynamic handle count after dropping `raw`.
+/// Sentinel handles (`0`, `1`) leave the live count unchanged; dynamic handles decrement it by 1.
+pub verified def liveCountAfterDrop(live: Int, raw: Int): Int
+    requires live >= 0
+    requires canDropHandle(raw) ==> live > 0
+    ensures res -> res >= 0
+    ensures res -> canDropHandle(raw) ==> res == live - 1
+    ensures res -> !canDropHandle(raw) ==> res == live
+= if (canDropHandle(raw)) live - 1 else live
+
+// ============================================================================
+// 2. Async Continuation / Callback Lifecycle Kernel
+// ============================================================================
+
+/// Lifecycle state of a one-shot async continuation slot.
+pub data CbState {
+    CbIdle,
+    CbPending,
+    CbResolved,
+    CbRejected,
+    CbCancelled,
+} : Eq
+
+/// Events observed by an async continuation slot.
+pub data CbEvent {
+    EvRegister,
+    EvResolve,
+    EvReject,
+    EvCancel,
+} : Eq
+
+/// Deterministic side-effect action commanded by the verified transition kernel.
+pub data CbAction {
+    ActStore,
+    ActResumeOk,
+    ActResumeErr,
+    ActDiscontinue,
+    ActIgnore,
+} : Eq
+
+/// Returns `true` once a continuation slot has reached a terminal settled state.
+pub verified def cbIsSettled(st: CbState): Bool
+    ensures res -> res <==> (st == CbResolved || st == CbRejected || st == CbCancelled)
+= match st {
+    CbResolved -> true,
+    CbRejected -> true,
+    CbCancelled -> true,
+    _ -> false,
+}
+
+/// Pure state transition function for a one-shot async continuation slot.
+/// Once settled (`CbResolved`, `CbRejected`, `CbCancelled`), no event can reopen the slot.
+pub verified def cbNextState(st: CbState, ev: CbEvent): CbState
+    ensures res -> cbIsSettled(st) ==> res == st
+    ensures res -> (st == CbIdle && ev == EvRegister) ==> res == CbPending
+    ensures res -> (st == CbPending && ev == EvResolve) ==> res == CbResolved
+    ensures res -> (st == CbPending && ev == EvReject) ==> res == CbRejected
+    ensures res -> (st == CbPending && ev == EvCancel) ==> res == CbCancelled
+= match (st, ev) {
+    (CbIdle, EvRegister) -> CbPending,
+    (CbPending, EvResolve) -> CbResolved,
+    (CbPending, EvReject) -> CbRejected,
+    (CbPending, EvCancel) -> CbCancelled,
+    _ -> st,
+}
+
+/// Pure action decision paired with `cbNextState`.
+/// Guarantees at-most-once resumption/discontinuation and safe ignoring of late settlements.
+pub verified def cbAction(st: CbState, ev: CbEvent): CbAction
+    ensures res -> (res == ActStore) <==> (st == CbIdle && ev == EvRegister)
+    ensures res -> (res == ActResumeOk) <==> (st == CbPending && ev == EvResolve)
+    ensures res -> (res == ActResumeErr) <==> (st == CbPending && ev == EvReject)
+    ensures res -> (res == ActDiscontinue) <==> (st == CbPending && ev == EvCancel)
+    ensures res -> cbIsSettled(st) ==> res == ActIgnore
+= match (st, ev) {
+    (CbIdle, EvRegister) -> ActStore,
+    (CbPending, EvResolve) -> ActResumeOk,
+    (CbPending, EvReject) -> ActResumeErr,
+    (CbPending, EvCancel) -> ActDiscontinue,
+    _ -> ActIgnore,
+}
+
+/// Change in active pending continuation count (`+1`, `-1`, or `0`) for a transition.
+pub verified def cbPendingDelta(st: CbState, ev: CbEvent): Int
+    ensures res -> res >= -1 && res <= 1
+    ensures res -> (res == 1) <==> (st == CbIdle && ev == EvRegister)
+    ensures res -> (res == -1) <==> (st == CbPending && (ev == EvResolve || ev == EvReject || ev == EvCancel))
+= match cbAction(st, ev) {
+    ActStore -> 1,
+    ActResumeOk -> -1,
+    ActResumeErr -> -1,
+    ActDiscontinue -> -1,
+    ActIgnore -> 0,
+}
+
+/// Allocates the next callback / task ID strictly positive and monotonic.
+pub verified def nextCallbackId(cur: Int): Int
+    requires cur >= 1 && cur < 9223372036854775807
+    ensures res -> res == cur + 1
+    ensures res -> res > cur
+    ensures res -> res >= 2
+= cur + 1
+
+// ============================================================================
+// 3. Verified Base64 Helpers & Binary Codec (for WasmGC `Uint8Array` <-> `Bytes`)
+// ============================================================================
+
+/// Maps an ASCII byte to its 6-bit Base64 value (`0..63`), or `-1` for padding/non-Base64 bytes.
+pub verified def b64DecodeChar(b: Int): Int
+    ensures res -> res >= -1 && res <= 63
+    ensures res -> (b >= 65 && b <= 90) ==> res == b - 65
+    ensures res -> (b >= 97 && b <= 122) ==> res == b - 71
+    ensures res -> (b >= 48 && b <= 57) ==> res == b + 4
+    ensures res -> b == 43 ==> res == 62
+    ensures res -> b == 47 ==> res == 63
+= if (b >= 65 && b <= 90) b - 65
+  else if (b >= 97 && b <= 122) b - 71
+  else if (b >= 48 && b <= 57) b + 4
+  else if (b == 43) 62
+  else if (b == 47) 63
+  else -1
+
+/// Maps a 6-bit value (`0..63`) to its standard Base64 ASCII byte.
+pub verified def b64EncodeByte(v: Int): Int
+    requires v >= 0 && v <= 63
+    ensures res -> res >= 43 && res <= 122
+= if (v < 26) 65 + v
+  else if (v < 52) 97 + (v - 26)
+  else if (v < 62) 48 + (v - 52)
+  else if (v == 62) 43
+  else 47
+
+/// Upper bound on decoded byte length for a Base64 string of length `n`.
+pub verified def b64DecodedBound(n: Int): Int
+    requires n >= 0 && n <= 1073741824
+    ensures res -> res >= 0
+= ((n + 3) / 4) * 3
+
+/// Encodes raw binary `Bytes` to standard Base64 ASCII string.
+pub def encodeBase64(buf: Bytes): String = {
+    let n = bytesLen(buf);
+    if (n == 0) {
+        ""
+    } else {
+        let out = bytesWithCap(((n + 2) / 3) * 4);
+        let i = cell 0;
+        while (@i < n) {
+            let b0 = bytesGet(buf, @i) & 255;
+            let rem = n - @i;
+            if (rem >= 3) {
+                let b1 = bytesGet(buf, @i + 1) & 255;
+                let b2 = bytesGet(buf, @i + 2) & 255;
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                bytesPushByte(out, b64EncodeByte((triple >>> 18) & 63));
+                bytesPushByte(out, b64EncodeByte((triple >>> 12) & 63));
+                bytesPushByte(out, b64EncodeByte((triple >>> 6) & 63));
+                bytesPushByte(out, b64EncodeByte(triple & 63));
+                i <- @i + 3
+            } else if (rem == 2) {
+                let b1 = bytesGet(buf, @i + 1) & 255;
+                let pair = (b0 << 10) | (b1 << 2);
+                bytesPushByte(out, b64EncodeByte((pair >>> 12) & 63));
+                bytesPushByte(out, b64EncodeByte((pair >>> 6) & 63));
+                bytesPushByte(out, b64EncodeByte(pair & 63));
+                bytesPushByte(out, 61);
+                i <- @i + 2
+            } else {
+                bytesPushByte(out, b64EncodeByte((b0 >>> 2) & 63));
+                bytesPushByte(out, b64EncodeByte((b0 & 3) << 4));
+                bytesPushByte(out, 61);
+                bytesPushByte(out, 61);
+                i <- @i + 1
+            }
+        };
+        bytesToString(out)
+    }
+}
+
+/// Decodes a standard Base64 ASCII string into raw binary `Bytes`.
+pub def decodeBase64(s: String): Bytes = {
+    let n = strLen(s);
+    if (n == 0) {
+        bytesNew()
+    } else {
+        let cap = if (n <= 1073741824) b64DecodedBound(n) else 0;
+        let out = bytesWithCap(cap);
+        let acc = cell 0;
+        let bits = cell 0;
+        let i = cell 0;
+        while (@i < n) {
+            let ch = strByteAt(s, @i) & 255;
+            if (ch == 61) {
+                i <- n
+            } else {
+                let v = b64DecodeChar(ch);
+                if (v >= 0) {
+                    acc <- (@acc << 6) | v;
+                    bits <- @bits + 6;
+                    if (@bits >= 8) {
+                        bits <- @bits - 8;
+                        bytesPushByte(out, (@acc >>> @bits) & 255)
+                    }
+                };
+                i <- @i + 1
+            }
+        };
+        out
+    }
+}

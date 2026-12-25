@@ -1,0 +1,302 @@
+/// Strongly-typed WebCrypto bindings over `js` + `js.async` (`js.crypto`).
+///
+/// Supports Ed25519 signing/verification, X25519 ECDH key agreement, AES-GCM authenticated
+/// encryption/decryption (128/192/256-bit keys, optional AAD), SHA-256 hashing, and CSPRNG
+/// across Browsers (Safari / iOS WKWebView), Node.js 22/24, and Cloudflare Workers.
+
+use std.bytes.{Bytes, bytesNew}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok}
+use js.handle.{
+    JsHandle, drop,
+    global, get, set, setStr, setBytes,
+    objNew, arrNew, arrPushStr,
+    fromStr, fromInt, fromBool, fromBytes, toBytes,
+    call, call1, call2, call3, call4, new1,
+}
+use js.async.{JsAsync, promiseFromHandle, await, awaitBool, awaitBytes}
+
+// ============================================================================
+// Strongly-Typed Key Handles
+// ============================================================================
+
+/// Opaque handle to a WebCrypto `CryptoKey`.
+pub opaque data CryptoKey(JsHandle) : Eq
+
+/// Key pair returned by asymmetric key generation (`generateEd25519`, `generateX25519`).
+pub data CryptoKeyPair {
+    publicKey: CryptoKey,
+    privateKey: CryptoKey,
+}
+
+/// Unwraps the underlying `JsHandle` (borrowing without transferring ownership).
+pub def cryptoKeyHandle(k: CryptoKey): JsHandle = match k { CryptoKey(h) -> h }
+
+/// Releases a `CryptoKey` handle back to the host bridge.
+pub def cryptoKeyDrop(k: CryptoKey): Void = drop(cryptoKeyHandle(k))
+
+/// Runs `body(k)` and releases `k` deterministically via `defer`.
+pub def withCryptoKey(k: CryptoKey, body: CryptoKey -> a / e): a / e = {
+    defer cryptoKeyDrop(k);
+    body(k)
+}
+
+/// Releases both `publicKey` and `privateKey` handles in a `CryptoKeyPair`.
+pub def cryptoKeyPairDrop(pair: CryptoKeyPair): Void = {
+    cryptoKeyDrop(pair.publicKey);
+    cryptoKeyDrop(pair.privateKey)
+}
+
+/// Runs `body(pair)` and releases both keys deterministically via `defer`.
+pub def withCryptoKeyPair(pair: CryptoKeyPair, body: CryptoKeyPair -> a / e): a / e = {
+    defer cryptoKeyPairDrop(pair);
+    body(pair)
+}
+
+// ============================================================================
+// Internal Helpers (Zero-Leak Scope Discipline)
+// ============================================================================
+
+def getSubtle(): JsHandle = {
+    let cryptoObj = global("crypto");
+    defer drop(cryptoObj);
+    get(cryptoObj, "subtle")
+}
+
+def makeAlgoName(name: String): JsHandle = {
+    let algo = objNew();
+    setStr(algo, "name", name);
+    algo
+}
+
+def makeUsages(usages: List String): JsHandle = {
+    let arr = arrNew();
+    for u in usages {
+        arrPushStr(arr, u)
+    };
+    arr
+}
+
+// ============================================================================
+// CSPRNG & Hashing
+// ============================================================================
+
+/// Generates `len` cryptographically secure random bytes via `crypto.getRandomValues`.
+pub def getRandomBytes(len: Int): Bytes =
+    if (len <= 0) {
+        bytesNew()
+    } else {
+        let u8Ctor = global("Uint8Array");
+        defer drop(u8Ctor);
+        let lenH = fromInt(len);
+        defer drop(lenH);
+        let buf = new1(u8Ctor, lenH);
+        defer drop(buf);
+        let cryptoObj = global("crypto");
+        defer drop(cryptoObj);
+        let filled = call1(cryptoObj, "getRandomValues", buf);
+        defer drop(filled);
+        toBytes(filled)
+    }
+
+/// Computes the SHA-256 digest of `msg` via `crypto.subtle.digest("SHA-256", msg)`.
+pub def sha256(msg: Bytes): Result Bytes String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let algo = fromStr("SHA-256");
+    defer drop(algo);
+    let msgH = fromBytes(msg);
+    defer drop(msgH);
+    awaitBytes(promiseFromHandle(call2(subtle, "digest", algo, msgH)))
+}
+
+// ============================================================================
+// Ed25519 Signing & Verification
+// ============================================================================
+
+/// Generates an Ed25519 signing/verification key pair.
+pub def generateEd25519(extractable: Bool): Result CryptoKeyPair String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let algo = makeAlgoName("Ed25519");
+    defer drop(algo);
+    let extH = fromBool(extractable);
+    defer drop(extH);
+    let usages = makeUsages(["sign", "verify"]);
+    defer drop(usages);
+    let pairH = await(promiseFromHandle(call3(subtle, "generateKey", algo, extH, usages)))?;
+    defer drop(pairH);
+    let pubH = get(pairH, "publicKey");
+    let privH = get(pairH, "privateKey");
+    Ok(CryptoKeyPair { publicKey: CryptoKey(pubH), privateKey: CryptoKey(privH) })
+}
+
+/// Signs `msg` with an Ed25519 `privateKey`, returning the 64-byte raw signature.
+pub def signEd25519(privateKey: CryptoKey, msg: Bytes): Result Bytes String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let algo = makeAlgoName("Ed25519");
+    defer drop(algo);
+    let msgH = fromBytes(msg);
+    defer drop(msgH);
+    awaitBytes(promiseFromHandle(call3(subtle, "sign", algo, cryptoKeyHandle(privateKey), msgH)))
+}
+
+/// Verifies a 64-byte Ed25519 `signature` over `msg` using `publicKey`.
+pub def verifyEd25519(publicKey: CryptoKey, signature: Bytes, msg: Bytes): Result Bool String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let algo = makeAlgoName("Ed25519");
+    defer drop(algo);
+    let sigH = fromBytes(signature);
+    defer drop(sigH);
+    let msgH = fromBytes(msg);
+    defer drop(msgH);
+    awaitBool(promiseFromHandle(call4(subtle, "verify", algo, cryptoKeyHandle(publicKey), sigH, msgH)))
+}
+
+/// Imports a raw 32-byte Ed25519 public key for verification.
+pub def importRawEd25519PublicKey(rawKey: Bytes): Result CryptoKey String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let fmt = fromStr("raw");
+    defer drop(fmt);
+    let keyH = fromBytes(rawKey);
+    defer drop(keyH);
+    let algo = makeAlgoName("Ed25519");
+    defer drop(algo);
+    let extH = fromBool(true);
+    defer drop(extH);
+    let usages = makeUsages(["verify"]);
+    defer drop(usages);
+    let out = await(promiseFromHandle(call(subtle, "importKey", [fmt, keyH, algo, extH, usages])))?;
+    Ok(CryptoKey(out))
+}
+
+// ============================================================================
+// X25519 Key Agreement (ECDH)
+// ============================================================================
+
+/// Generates an X25519 key-agreement key pair.
+pub def generateX25519(extractable: Bool): Result CryptoKeyPair String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let algo = makeAlgoName("X25519");
+    defer drop(algo);
+    let extH = fromBool(extractable);
+    defer drop(extH);
+    let usages = makeUsages(["deriveBits"]);
+    defer drop(usages);
+    let pairH = await(promiseFromHandle(call3(subtle, "generateKey", algo, extH, usages)))?;
+    defer drop(pairH);
+    let pubH = get(pairH, "publicKey");
+    let privH = get(pairH, "privateKey");
+    Ok(CryptoKeyPair { publicKey: CryptoKey(pubH), privateKey: CryptoKey(privH) })
+}
+
+/// Derives `bitLen` shared secret bits (typically 256) using X25519 ECDH.
+pub def deriveBitsX25519(
+    privateKey: CryptoKey,
+    peerPublicKey: CryptoKey,
+    bitLen: Int,
+): Result Bytes String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let algo = makeAlgoName("X25519");
+    defer drop(algo);
+    set(algo, "public", cryptoKeyHandle(peerPublicKey));
+    let bitsH = fromInt(bitLen);
+    defer drop(bitsH);
+    awaitBytes(promiseFromHandle(call3(subtle, "deriveBits", algo, cryptoKeyHandle(privateKey), bitsH)))
+}
+
+/// Imports a raw 32-byte X25519 public key for ECDH `deriveBitsX25519`.
+pub def importRawX25519PublicKey(rawKey: Bytes): Result CryptoKey String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let fmt = fromStr("raw");
+    defer drop(fmt);
+    let keyH = fromBytes(rawKey);
+    defer drop(keyH);
+    let algo = makeAlgoName("X25519");
+    defer drop(algo);
+    let extH = fromBool(true);
+    defer drop(extH);
+    let usages = makeUsages([]);
+    defer drop(usages);
+    let out = await(promiseFromHandle(call(subtle, "importKey", [fmt, keyH, algo, extH, usages])))?;
+    Ok(CryptoKey(out))
+}
+
+/// Exports a raw public or symmetric key (`"raw"` format) to `Bytes`.
+pub def exportRawKey(key: CryptoKey): Result Bytes String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let fmt = fromStr("raw");
+    defer drop(fmt);
+    awaitBytes(promiseFromHandle(call2(subtle, "exportKey", fmt, cryptoKeyHandle(key))))
+}
+
+// ============================================================================
+// AES-GCM Authenticated Encryption & Decryption
+// ============================================================================
+
+/// Imports a raw AES-GCM key (16 bytes for AES-128-GCM or 32 bytes for AES-256-GCM).
+pub def importRawAesGcmKey(rawKey: Bytes, extractable: Bool): Result CryptoKey String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let fmt = fromStr("raw");
+    defer drop(fmt);
+    let keyH = fromBytes(rawKey);
+    defer drop(keyH);
+    let algo = makeAlgoName("AES-GCM");
+    defer drop(algo);
+    let extH = fromBool(extractable);
+    defer drop(extH);
+    let usages = makeUsages(["encrypt", "decrypt"]);
+    defer drop(usages);
+    let out = await(promiseFromHandle(call(subtle, "importKey", [fmt, keyH, algo, extH, usages])))?;
+    Ok(CryptoKey(out))
+}
+
+def makeAesGcmParams(iv: Bytes, aad: Option Bytes): JsHandle = {
+    let params = makeAlgoName("AES-GCM");
+    setBytes(params, "iv", iv);
+    match aad {
+        Some(a) -> setBytes(params, "additionalData", a),
+        None -> (),
+    };
+    params
+}
+
+/// Encrypts `plaintext` with AES-GCM (`iv` typically 12 bytes, optional `aad`).
+pub def aesGcmEncrypt(
+    key: CryptoKey,
+    iv: Bytes,
+    aad: Option Bytes,
+    plaintext: Bytes,
+): Result Bytes String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let params = makeAesGcmParams(iv, aad);
+    defer drop(params);
+    let ptH = fromBytes(plaintext);
+    defer drop(ptH);
+    awaitBytes(promiseFromHandle(call3(subtle, "encrypt", params, cryptoKeyHandle(key), ptH)))
+}
+
+/// Decrypts AES-GCM `ciphertext` (with appended 16-byte authentication tag).
+pub def aesGcmDecrypt(
+    key: CryptoKey,
+    iv: Bytes,
+    aad: Option Bytes,
+    ciphertext: Bytes,
+): Result Bytes String / JsAsync = {
+    let subtle = getSubtle();
+    defer drop(subtle);
+    let params = makeAesGcmParams(iv, aad);
+    defer drop(params);
+    let ctH = fromBytes(ciphertext);
+    defer drop(ctH);
+    awaitBytes(promiseFromHandle(call3(subtle, "decrypt", params, cryptoKeyHandle(key), ctH)))
+}

@@ -1,0 +1,271 @@
+/// Core opaque JS handles, lifetime guards, value conversions, and JS object/array/call ops (`js.handle`).
+///
+/// Re-exported in full by the package root `js`.
+
+use std.bytes.{Bytes, bytesLen, bytesGet}
+use std.list.{listLen}
+use js.kernel.{
+    handleNullRaw, handleGlobalRaw,
+    isSentinelHandle, canDropHandle,
+    decodeBase64,
+}
+use js.raw.{
+    rawJsGlobal, rawJsGet, rawJsSet, rawJsDelete, rawJsHas, rawJsTypeof, rawJsIsNullish,
+    rawJsCall, rawJsNew,
+    rawJsFromStr, rawJsToStr, rawJsFromInt, rawJsToInt, rawJsFromFloat, rawJsToFloat,
+    rawJsFromBool, rawJsToBool, rawJsFromBytes, rawJsToBytes,
+    rawJsObjNew, rawJsArrNew, rawJsArrLen, rawJsArrGet, rawJsArrPush,
+    rawJsDeferred, rawJsDrop, rawJsLiveCount,
+}
+
+// ============================================================================
+// Opaque JS Handle & Deterministic Lifetime Management
+// ============================================================================
+
+/// Opaque handle referencing a JavaScript value in `host/js_bridge.mjs`.
+///
+/// Sentinel handles `0` (`null`/`undefined`) and `1` (`globalThis`) are statically
+/// protected from deletion by `js.kernel.canDropHandle`.
+pub opaque data JsHandle(Int) : Eq
+
+/// Sentinel handle representing JS `null` / `undefined`.
+pub def jsNull(): JsHandle = JsHandle(handleNullRaw)
+
+/// Sentinel handle representing JS `globalThis`.
+pub def jsGlobalThis(): JsHandle = JsHandle(handleGlobalRaw)
+
+/// Extracts the underlying integer handle ID (for low-level bridge interop).
+pub def handleRaw(h: JsHandle): Int = match h { JsHandle(raw) -> raw }
+
+/// Constructs a `JsHandle` from a raw bridge handle ID.
+pub def handleFromRaw(raw: Int): JsHandle = JsHandle(raw)
+
+/// Returns `true` if `h` is a reserved sentinel handle (`0` or `1`).
+pub def isSentinel(h: JsHandle): Bool = isSentinelHandle(handleRaw(h))
+
+/// Releases a dynamically allocated JS handle back to the host bridge.
+/// Sentinel handles (`0 = null/undefined`, `1 = globalThis`) are ignored via `canDropHandle`.
+pub def drop(h: JsHandle): Void = {
+    let raw = handleRaw(h);
+    if (canDropHandle(raw)) rawJsDrop(raw) else ()
+}
+
+/// Runs `body(h)` and deterministically releases `h` via `defer` on normal return,
+/// `?` early exit, or algebraic effect abort/discontinuation.
+pub def withHandle(h: JsHandle, body: JsHandle -> a / e): a / e = {
+    defer drop(h);
+    body(h)
+}
+
+/// Returns the number of currently live dynamic handles in the host bridge table.
+/// Useful for asserting zero handle leaks (`jsLiveCount() == 0`) in tests.
+pub def jsLiveCount(): Int = rawJsLiveCount()
+
+// ============================================================================
+// Typed Sidra <-> JS Value Conversion (`JsVal`)
+// ============================================================================
+
+/// Tagged Sidra representation of primitive JS values for convenient bridging.
+pub data JsVal {
+    JsNullVal,
+    JsBoolVal(Bool),
+    JsIntVal(Int),
+    JsFloatVal(Float),
+    JsStrVal(String),
+    JsBytesVal(Bytes),
+    JsHandleVal(JsHandle),
+}
+
+/// Allocates a JS handle holding the given `JsVal`.
+/// Note: `JsHandleVal(h)` returns `h` directly without re-allocating.
+pub def fromJsVal(v: JsVal): JsHandle = match v {
+    JsNullVal -> jsNull(),
+    JsBoolVal(b) -> fromBool(b),
+    JsIntVal(n) -> fromInt(n),
+    JsFloatVal(f) -> fromFloat(f),
+    JsStrVal(s) -> fromStr(s),
+    JsBytesVal(bs) -> fromBytes(bs),
+    JsHandleVal(h) -> h,
+}
+
+pub def fromStr(s: String): JsHandle = JsHandle(rawJsFromStr(s))
+pub def toStr(h: JsHandle): String = rawJsToStr(handleRaw(h))
+
+pub def fromInt(n: Int): JsHandle = JsHandle(rawJsFromInt(n))
+pub def toInt(h: JsHandle): Int = rawJsToInt(handleRaw(h))
+
+pub def fromFloat(f: Float): JsHandle = JsHandle(rawJsFromFloat(f))
+pub def toFloat(h: JsHandle): Float = rawJsToFloat(handleRaw(h))
+
+pub def fromBool(b: Bool): JsHandle = JsHandle(rawJsFromBool(b))
+pub def toBool(h: JsHandle): Bool = rawJsToBool(handleRaw(h))
+
+/// Bridges Sidra `Bytes` directly to a JS `Uint8Array` via WasmGC `MutArray Char` bulk copy.
+pub def fromBytes(buf: Bytes): JsHandle = {
+    let n = bytesLen(buf);
+    let arr: MutArray Char = arrayNew(n, intToChar(0));
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(arr, @i, intToChar(bytesGet(buf, @i) & 255));
+        i <- @i + 1
+    };
+    JsHandle(rawJsFromBytes(arr))
+}
+
+/// Bridges a JS `Uint8Array`, `ArrayBuffer`, or `ArrayBufferView` handle into Sidra `Bytes`.
+pub def toBytes(h: JsHandle): Bytes =
+    decodeBase64(rawJsToBytes(handleRaw(h)))
+
+// ============================================================================
+// Globals, Properties, Objects, Arrays, Calls & Constructors
+// ============================================================================
+
+/// Looks up a property on `globalThis` (passing `""` returns `jsGlobalThis()`).
+pub def global(name: String): JsHandle = JsHandle(rawJsGlobal(name))
+
+pub def get(h: JsHandle, prop: String): JsHandle = JsHandle(rawJsGet(handleRaw(h), prop))
+pub def set(h: JsHandle, prop: String, valH: JsHandle): Void = rawJsSet(handleRaw(h), prop, handleRaw(valH))
+pub def deleteProp(h: JsHandle, prop: String): Bool = rawJsDelete(handleRaw(h), prop)
+pub def hasProp(h: JsHandle, prop: String): Bool = rawJsHas(handleRaw(h), prop)
+pub def typeofVal(h: JsHandle): String = rawJsTypeof(handleRaw(h))
+pub def isNullish(h: JsHandle): Bool = rawJsIsNullish(handleRaw(h))
+
+/// Convenience property setters that automatically drop the temporary value handle.
+pub def setStr(obj: JsHandle, prop: String, s: String): Void = {
+    let v = fromStr(s);
+    defer drop(v);
+    set(obj, prop, v)
+}
+
+pub def setInt(obj: JsHandle, prop: String, n: Int): Void = {
+    let v = fromInt(n);
+    defer drop(v);
+    set(obj, prop, v)
+}
+
+pub def setFloat(obj: JsHandle, prop: String, f: Float): Void = {
+    let v = fromFloat(f);
+    defer drop(v);
+    set(obj, prop, v)
+}
+
+pub def setBool(obj: JsHandle, prop: String, b: Bool): Void = {
+    let v = fromBool(b);
+    defer drop(v);
+    set(obj, prop, v)
+}
+
+pub def setBytes(obj: JsHandle, prop: String, buf: Bytes): Void = {
+    let v = fromBytes(buf);
+    defer drop(v);
+    set(obj, prop, v)
+}
+
+/// Convenience property getters that automatically drop the temporary property handle.
+pub def getStr(obj: JsHandle, prop: String): String =
+    withHandle(get(obj, prop), toStr)
+
+pub def getInt(obj: JsHandle, prop: String): Int =
+    withHandle(get(obj, prop), toInt)
+
+pub def getFloat(obj: JsHandle, prop: String): Float =
+    withHandle(get(obj, prop), toFloat)
+
+pub def getBool(obj: JsHandle, prop: String): Bool =
+    withHandle(get(obj, prop), toBool)
+
+pub def getBytes(obj: JsHandle, prop: String): Bytes =
+    withHandle(get(obj, prop), toBytes)
+
+/// Allocates a fresh empty JS object `{}`.
+pub def objNew(): JsHandle = JsHandle(rawJsObjNew())
+
+/// Allocates a fresh empty JS array `[]`.
+pub def arrNew(): JsHandle = JsHandle(rawJsArrNew())
+
+pub def arrLen(h: JsHandle): Int = rawJsArrLen(handleRaw(h))
+pub def arrGet(h: JsHandle, idx: Int): JsHandle = JsHandle(rawJsArrGet(handleRaw(h), idx))
+pub def arrPush(h: JsHandle, valH: JsHandle): Void = rawJsArrPush(handleRaw(h), handleRaw(valH))
+
+pub def arrPushStr(arr: JsHandle, s: String): Void = {
+    let v = fromStr(s);
+    defer drop(v);
+    arrPush(arr, v)
+}
+
+/// Allocates a JS `{ promise, resolve, reject }` deferred object handle.
+pub def jsDeferred(): JsHandle = JsHandle(rawJsDeferred())
+
+def packArgs(args: List JsHandle): MutArray Int = {
+    let n = listLen(args);
+    let arr: MutArray Int = arrayNew(n, 0);
+    let i = cell 0;
+    for h in args {
+        arraySet(arr, @i, handleRaw(h));
+        i <- @i + 1
+    };
+    arr
+}
+
+/// Invokes `target[method](...args)`. Pass `method = ""` to call `target(...args)` as a function.
+pub def call(target: JsHandle, method: String, args: List JsHandle): JsHandle =
+    JsHandle(rawJsCall(handleRaw(target), method, packArgs(args)))
+
+pub def call0(target: JsHandle, method: String): JsHandle =
+    JsHandle(rawJsCall(handleRaw(target), method, arrayNew(0, 0)))
+
+pub def call1(target: JsHandle, method: String, a0: JsHandle): JsHandle = {
+    let arr: MutArray Int = arrayNew(1, handleRaw(a0));
+    JsHandle(rawJsCall(handleRaw(target), method, arr))
+}
+
+pub def call2(target: JsHandle, method: String, a0: JsHandle, a1: JsHandle): JsHandle = {
+    let arr: MutArray Int = arrayNew(2, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    JsHandle(rawJsCall(handleRaw(target), method, arr))
+}
+
+pub def call3(target: JsHandle, method: String, a0: JsHandle, a1: JsHandle, a2: JsHandle): JsHandle = {
+    let arr: MutArray Int = arrayNew(3, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    arraySet(arr, 2, handleRaw(a2));
+    JsHandle(rawJsCall(handleRaw(target), method, arr))
+}
+
+pub def call4(
+    target: JsHandle,
+    method: String,
+    a0: JsHandle,
+    a1: JsHandle,
+    a2: JsHandle,
+    a3: JsHandle,
+): JsHandle = {
+    let arr: MutArray Int = arrayNew(4, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    arraySet(arr, 2, handleRaw(a2));
+    arraySet(arr, 3, handleRaw(a3));
+    JsHandle(rawJsCall(handleRaw(target), method, arr))
+}
+
+/// Calls a JS function handle directly with arguments (`fn(...args)`).
+pub def callFn(fnH: JsHandle, args: List JsHandle): JsHandle = call(fnH, "", args)
+pub def callFn0(fnH: JsHandle): JsHandle = call0(fnH, "")
+pub def callFn1(fnH: JsHandle, a0: JsHandle): JsHandle = call1(fnH, "", a0)
+
+/// Constructs a JS object via `new Ctor(...args)`.
+pub def newObj(ctor: JsHandle, args: List JsHandle): JsHandle =
+    JsHandle(rawJsNew(handleRaw(ctor), packArgs(args)))
+
+pub def new0(ctor: JsHandle): JsHandle =
+    JsHandle(rawJsNew(handleRaw(ctor), arrayNew(0, 0)))
+
+pub def new1(ctor: JsHandle, a0: JsHandle): JsHandle = {
+    let arr: MutArray Int = arrayNew(1, handleRaw(a0));
+    JsHandle(rawJsNew(handleRaw(ctor), arr))
+}
+
+pub def new2(ctor: JsHandle, a0: JsHandle, a1: JsHandle): JsHandle = {
+    let arr: MutArray Int = arrayNew(2, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    JsHandle(rawJsNew(handleRaw(ctor), arr))
+}

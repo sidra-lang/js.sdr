@@ -1,0 +1,14 @@
+name = "js_e2e"
+version = "0.1.0"
+src_dir = "src"
+
+[deps]
+js = { path = "../.." }
+
+[target.wasm-gc]
+owns_main = true
+exports = ["run_e2e", "e2e_done", "e2e_ok", "e2e_report"]
+
+[target.js]
+owns_main = true
+exports = ["run_e2e", "e2e_done", "e2e_ok", "e2e_report"]

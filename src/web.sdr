@@ -1,0 +1,390 @@
+/// Strongly-typed browser / Node / Workers Web API wrappers (`js.web`).
+///
+/// Covers `Timer`, `EventTarget`, `AbortController`/`AbortSignal`, `Fetch`, `WebSocket`,
+/// and WebRTC (`RtcPeerConnection`, `RtcDataChannel`), maintaining deterministic zero-leak
+/// handle discipline via `defer drop(...)`.
+
+use std.bytes.Bytes
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok}
+use js.handle.{
+    JsHandle, handleRaw, drop,
+    global, get, set, setStr, getStr, getInt, getBool, isNullish,
+    objNew, fromStr, toStr, toBool, fromBytes,
+    call0, call1, call2, new0, new1, new2,
+}
+use js.raw.{rawJsOn, rawJsOff, rawJsSetTimeout, rawJsClearTimeout}
+use js.async.{
+    JsAsync, promiseFromHandle, await, awaitVoid, awaitStr, awaitBytes,
+    registerHostCallback, unregisterHostCallback,
+}
+
+// ============================================================================
+// Timers (`setTimeout` / `clearTimeout`)
+// ============================================================================
+
+/// Opaque handle representing a scheduled host timer.
+pub opaque data TimerId(Int) : Eq
+
+/// Schedules a one-shot timer firing `onFire()` after `delayMs` milliseconds.
+pub def setTimeout(delayMs: Int, onFire: () -> Void): TimerId = {
+    let cbId = registerHostCallback(true, _ -> onFire());
+    TimerId(rawJsSetTimeout(delayMs, cbId))
+}
+
+/// Cancels a pending timer and releases its callback entry.
+pub def clearTimeout(id: TimerId): Void = match id {
+    TimerId(raw) -> {
+        rawJsClearTimeout(raw);
+        unregisterHostCallback(raw)
+    },
+}
+
+// ============================================================================
+// EventTarget & Subscriptions
+// ============================================================================
+
+/// Opaque handle to a DOM/Web `EventTarget`.
+pub opaque data EventTarget(JsHandle) : Eq
+
+/// Opaque handle representing an active `addEventListener` subscription.
+pub opaque data EventSubscription(Int) : Eq
+
+/// Creates a fresh `new EventTarget()`.
+pub def eventTargetNew(): EventTarget = {
+    let ctor = global("EventTarget");
+    defer drop(ctor);
+    EventTarget(new0(ctor))
+}
+
+/// Wraps an existing `JsHandle` implementing `EventTarget`.
+pub def eventTargetFromHandle(h: JsHandle): EventTarget = EventTarget(h)
+
+/// Borrows the underlying `JsHandle` of an `EventTarget`.
+pub def eventTargetHandle(t: EventTarget): JsHandle = match t { EventTarget(h) -> h }
+
+/// Drops an `EventTarget` handle.
+pub def eventTargetDrop(t: EventTarget): Void = drop(eventTargetHandle(t))
+
+/// Runs `body(t)` and drops `t` deterministically via `defer`.
+pub def withEventTarget(t: EventTarget, body: EventTarget -> a / e): a / e = {
+    defer eventTargetDrop(t);
+    body(t)
+}
+
+/// Registers an event listener for `eventName` on `target`.
+/// The `JsHandle` passed to `handler` is automatically dropped after `handler` returns.
+pub def onEvent(target: EventTarget, eventName: String, handler: JsHandle -> Void): EventSubscription = {
+    let cbId = registerHostCallback(false, handler);
+    rawJsOn(handleRaw(eventTargetHandle(target)), eventName, cbId);
+    EventSubscription(cbId)
+}
+
+/// Unregisters a previously created `EventSubscription` and frees its host listener.
+pub def offEvent(sub: EventSubscription): Void = match sub {
+    EventSubscription(cbId) -> {
+        rawJsOff(cbId);
+        unregisterHostCallback(cbId)
+    },
+}
+
+/// Dispatches a `CustomEvent(eventName, { detail })` on `target`, returning `dispatchEvent`'s boolean result.
+/// Caller retains ownership of `detail`.
+pub def dispatchCustomEvent(target: EventTarget, eventName: String, detail: JsHandle): Bool = {
+    let ctor = global("CustomEvent");
+    defer drop(ctor);
+    let nameH = fromStr(eventName);
+    defer drop(nameH);
+    let init = objNew();
+    defer drop(init);
+    set(init, "detail", detail);
+    let ev = new2(ctor, nameH, init);
+    defer drop(ev);
+    let res = call1(eventTargetHandle(target), "dispatchEvent", ev);
+    defer drop(res);
+    toBool(res)
+}
+
+/// Dispatches a `CustomEvent` with a string `detail` payload on `target`.
+pub def dispatchCustomEventStr(target: EventTarget, eventName: String, detail: String): Bool = {
+    let detailH = fromStr(detail);
+    defer drop(detailH);
+    dispatchCustomEvent(target, eventName, detailH)
+}
+
+// ============================================================================
+// AbortController & AbortSignal
+// ============================================================================
+
+/// Opaque handle to a Web `AbortController`.
+pub opaque data AbortController(JsHandle) : Eq
+
+/// Opaque handle to a Web `AbortSignal`.
+pub opaque data AbortSignal(JsHandle) : Eq
+
+/// Creates a new `AbortController`.
+pub def abortControllerNew(): AbortController = {
+    let ctor = global("AbortController");
+    defer drop(ctor);
+    AbortController(new0(ctor))
+}
+
+pub def abortControllerHandle(c: AbortController): JsHandle = match c { AbortController(h) -> h }
+pub def abortControllerDrop(c: AbortController): Void = drop(abortControllerHandle(c))
+
+pub def withAbortController(c: AbortController, body: AbortController -> a / e): a / e = {
+    defer abortControllerDrop(c);
+    body(c)
+}
+
+/// Returns an owned `AbortSignal` handle from `controller.signal` (drop with `abortSignalDrop`).
+pub def abortControllerSignal(c: AbortController): AbortSignal =
+    AbortSignal(get(abortControllerHandle(c), "signal"))
+
+/// Signals abort on `controller` without an explicit reason.
+pub def abortControllerAbort(c: AbortController): Void =
+    drop(call0(abortControllerHandle(c), "abort"))
+
+/// Signals abort on `controller` with a string `reason`.
+pub def abortControllerAbortWithReason(c: AbortController, reason: String): Void = {
+    let r = fromStr(reason);
+    defer drop(r);
+    drop(call1(abortControllerHandle(c), "abort", r))
+}
+
+pub def abortSignalHandle(s: AbortSignal): JsHandle = match s { AbortSignal(h) -> h }
+pub def abortSignalDrop(s: AbortSignal): Void = drop(abortSignalHandle(s))
+
+pub def withAbortSignal(s: AbortSignal, body: AbortSignal -> a / e): a / e = {
+    defer abortSignalDrop(s);
+    body(s)
+}
+
+/// Returns `signal.aborted`.
+pub def abortSignalAborted(s: AbortSignal): Bool = getBool(abortSignalHandle(s), "aborted")
+
+/// Returns `Some(reason)` if `signal.reason` is non-nullish, or `None`.
+pub def abortSignalReason(s: AbortSignal): Option String = {
+    let r = get(abortSignalHandle(s), "reason");
+    defer drop(r);
+    if (isNullish(r)) None else Some(toStr(r))
+}
+
+/// Borrows an `AbortSignal` as an `EventTarget` (for `"abort"` listeners; do not drop separately).
+pub def abortSignalAsEventTarget(s: AbortSignal): EventTarget =
+    EventTarget(abortSignalHandle(s))
+
+// ============================================================================
+// Fetch API
+// ============================================================================
+
+/// Options passed to `fetchWith`.
+pub data FetchInit {
+    fetchMethod: String,
+    fetchHeaders: List (String, String),
+    fetchBody: Option String,
+    fetchSignal: Option AbortSignal,
+}
+
+/// Opaque handle to a Web `Response` returned by `fetch`.
+pub opaque data FetchResponse(JsHandle) : Eq
+
+pub def responseHandle(r: FetchResponse): JsHandle = match r { FetchResponse(h) -> h }
+pub def responseDrop(r: FetchResponse): Void = drop(responseHandle(r))
+
+pub def withResponse(r: FetchResponse, body: FetchResponse -> a / e): a / e = {
+    defer responseDrop(r);
+    body(r)
+}
+
+/// Performs a simple `GET` request via global `fetch(url)`.
+pub def fetch(url: String): Result FetchResponse String / JsAsync = {
+    let fnH = global("fetch");
+    defer drop(fnH);
+    let urlH = fromStr(url);
+    defer drop(urlH);
+    let respH = await(promiseFromHandle(call1(fnH, "", urlH)))?;
+    Ok(FetchResponse(respH))
+}
+
+/// Performs a configured HTTP request via global `fetch(url, init)`.
+pub def fetchWith(url: String, init: FetchInit): Result FetchResponse String / JsAsync = {
+    let fnH = global("fetch");
+    defer drop(fnH);
+    let urlH = fromStr(url);
+    defer drop(urlH);
+    let opts = objNew();
+    defer drop(opts);
+    setStr(opts, "method", init.fetchMethod);
+    let hdrs = objNew();
+    defer drop(hdrs);
+    for (k, v) in init.fetchHeaders {
+        setStr(hdrs, k, v)
+    };
+    set(opts, "headers", hdrs);
+    match init.fetchBody {
+        Some(b) -> setStr(opts, "body", b),
+        None -> (),
+    };
+    match init.fetchSignal {
+        Some(sig) -> set(opts, "signal", abortSignalHandle(sig)),
+        None -> (),
+    };
+    let respH = await(promiseFromHandle(call2(fnH, "", urlH, opts)))?;
+    Ok(FetchResponse(respH))
+}
+
+pub def responseOk(r: FetchResponse): Bool = getBool(responseHandle(r), "ok")
+pub def responseStatus(r: FetchResponse): Int = getInt(responseHandle(r), "status")
+pub def responseStatusText(r: FetchResponse): String = getStr(responseHandle(r), "statusText")
+
+pub def responseHeader(r: FetchResponse, name: String): Option String = {
+    let hdrs = get(responseHandle(r), "headers");
+    defer drop(hdrs);
+    let nameH = fromStr(name);
+    defer drop(nameH);
+    let v = call1(hdrs, "get", nameH);
+    defer drop(v);
+    if (isNullish(v)) None else Some(toStr(v))
+}
+
+pub def responseText(r: FetchResponse): Result String String / JsAsync =
+    awaitStr(promiseFromHandle(call0(responseHandle(r), "text")))
+
+pub def responseBytes(r: FetchResponse): Result Bytes String / JsAsync =
+    awaitBytes(promiseFromHandle(call0(responseHandle(r), "arrayBuffer")))
+
+// ============================================================================
+// WebSocket
+// ============================================================================
+
+/// Opaque handle to a Web `WebSocket`.
+pub opaque data WebSocket(JsHandle) : Eq
+
+pub def webSocketNew(url: String): WebSocket = {
+    let ctor = global("WebSocket");
+    defer drop(ctor);
+    let urlH = fromStr(url);
+    defer drop(urlH);
+    WebSocket(new1(ctor, urlH))
+}
+
+pub def webSocketHandle(ws: WebSocket): JsHandle = match ws { WebSocket(h) -> h }
+pub def webSocketDrop(ws: WebSocket): Void = drop(webSocketHandle(ws))
+
+pub def withWebSocket(ws: WebSocket, body: WebSocket -> a / e): a / e = {
+    defer webSocketDrop(ws);
+    body(ws)
+}
+
+pub def webSocketReadyState(ws: WebSocket): Int = getInt(webSocketHandle(ws), "readyState")
+
+pub def webSocketSendText(ws: WebSocket, text: String): Void = {
+    let t = fromStr(text);
+    defer drop(t);
+    drop(call1(webSocketHandle(ws), "send", t))
+}
+
+pub def webSocketSendBytes(ws: WebSocket, payload: Bytes): Void = {
+    let b = fromBytes(payload);
+    defer drop(b);
+    drop(call1(webSocketHandle(ws), "send", b))
+}
+
+pub def webSocketClose(ws: WebSocket): Void =
+    drop(call0(webSocketHandle(ws), "close"))
+
+/// Borrows a `WebSocket` as an `EventTarget` (do not drop separately).
+pub def webSocketAsEventTarget(ws: WebSocket): EventTarget = EventTarget(webSocketHandle(ws))
+
+// ============================================================================
+// WebRTC (`RtcPeerConnection` & `RtcDataChannel`)
+// ============================================================================
+
+/// Opaque handle to a WebRTC `RTCPeerConnection`.
+pub opaque data RtcPeerConnection(JsHandle) : Eq
+
+/// Opaque handle to a WebRTC `RTCDataChannel`.
+pub opaque data RtcDataChannel(JsHandle) : Eq
+
+/// Creates `new RTCPeerConnection(config)` (pass `jsNull()` for default empty config).
+pub def rtcPeerConnectionNew(config: JsHandle): RtcPeerConnection = {
+    let ctor = global("RTCPeerConnection");
+    defer drop(ctor);
+    let pc = if (isNullish(config)) new0(ctor) else new1(ctor, config);
+    RtcPeerConnection(pc)
+}
+
+pub def rtcPeerHandle(pc: RtcPeerConnection): JsHandle = match pc { RtcPeerConnection(h) -> h }
+pub def rtcPeerDrop(pc: RtcPeerConnection): Void = drop(rtcPeerHandle(pc))
+
+pub def withRtcPeerConnection(pc: RtcPeerConnection, body: RtcPeerConnection -> a / e): a / e = {
+    defer rtcPeerDrop(pc);
+    body(pc)
+}
+
+/// Creates a data channel on `pc` (`config` may be `jsNull()` for defaults).
+pub def rtcCreateDataChannel(pc: RtcPeerConnection, label: String, config: JsHandle): RtcDataChannel = {
+    let lbl = fromStr(label);
+    defer drop(lbl);
+    let dc = if (isNullish(config)) call1(rtcPeerHandle(pc), "createDataChannel", lbl)
+             else call2(rtcPeerHandle(pc), "createDataChannel", lbl, config);
+    RtcDataChannel(dc)
+}
+
+/// Calls `pc.createOffer()` and returns the owned `RTCSessionDescriptionInit` handle.
+pub def rtcCreateOffer(pc: RtcPeerConnection): Result JsHandle String / JsAsync =
+    await(promiseFromHandle(call0(rtcPeerHandle(pc), "createOffer")))
+
+/// Calls `pc.createAnswer()` and returns the owned `RTCSessionDescriptionInit` handle.
+pub def rtcCreateAnswer(pc: RtcPeerConnection): Result JsHandle String / JsAsync =
+    await(promiseFromHandle(call0(rtcPeerHandle(pc), "createAnswer")))
+
+/// Calls `pc.setLocalDescription(desc)`.
+pub def rtcSetLocalDescription(pc: RtcPeerConnection, desc: JsHandle): Result Void String / JsAsync =
+    awaitVoid(promiseFromHandle(call1(rtcPeerHandle(pc), "setLocalDescription", desc)))
+
+/// Calls `pc.setRemoteDescription(desc)`.
+pub def rtcSetRemoteDescription(pc: RtcPeerConnection, desc: JsHandle): Result Void String / JsAsync =
+    awaitVoid(promiseFromHandle(call1(rtcPeerHandle(pc), "setRemoteDescription", desc)))
+
+/// Calls `pc.addIceCandidate(candidate)`.
+pub def rtcAddIceCandidate(pc: RtcPeerConnection, candidate: JsHandle): Result Void String / JsAsync =
+    awaitVoid(promiseFromHandle(call1(rtcPeerHandle(pc), "addIceCandidate", candidate)))
+
+pub def rtcConnectionState(pc: RtcPeerConnection): String = getStr(rtcPeerHandle(pc), "connectionState")
+pub def rtcIceConnectionState(pc: RtcPeerConnection): String = getStr(rtcPeerHandle(pc), "iceConnectionState")
+pub def rtcClose(pc: RtcPeerConnection): Void = drop(call0(rtcPeerHandle(pc), "close"))
+
+/// Borrows an `RtcPeerConnection` as an `EventTarget` (do not drop separately).
+pub def rtcPeerAsEventTarget(pc: RtcPeerConnection): EventTarget = EventTarget(rtcPeerHandle(pc))
+
+pub def rtcDataChannelHandle(dc: RtcDataChannel): JsHandle = match dc { RtcDataChannel(h) -> h }
+pub def rtcDataChannelFromHandle(h: JsHandle): RtcDataChannel = RtcDataChannel(h)
+pub def rtcDataChannelDrop(dc: RtcDataChannel): Void = drop(rtcDataChannelHandle(dc))
+
+pub def withRtcDataChannel(dc: RtcDataChannel, body: RtcDataChannel -> a / e): a / e = {
+    defer rtcDataChannelDrop(dc);
+    body(dc)
+}
+
+pub def rtcDataChannelLabel(dc: RtcDataChannel): String = getStr(rtcDataChannelHandle(dc), "label")
+pub def rtcDataChannelReadyState(dc: RtcDataChannel): String = getStr(rtcDataChannelHandle(dc), "readyState")
+
+pub def rtcDataChannelSendText(dc: RtcDataChannel, text: String): Void = {
+    let t = fromStr(text);
+    defer drop(t);
+    drop(call1(rtcDataChannelHandle(dc), "send", t))
+}
+
+pub def rtcDataChannelSendBytes(dc: RtcDataChannel, payload: Bytes): Void = {
+    let b = fromBytes(payload);
+    defer drop(b);
+    drop(call1(rtcDataChannelHandle(dc), "send", b))
+}
+
+pub def rtcDataChannelClose(dc: RtcDataChannel): Void =
+    drop(call0(rtcDataChannelHandle(dc), "close"))
+
+/// Borrows an `RtcDataChannel` as an `EventTarget` (do not drop separately).
+pub def rtcDataChannelAsEventTarget(dc: RtcDataChannel): EventTarget = EventTarget(rtcDataChannelHandle(dc))
