@@ -3,7 +3,8 @@
 /// Re-exported in full by the package root `js`.
 
 use std.bytes.{Bytes, bytesLen, bytesGet}
-use std.list.{listLen}
+use std.list.{listLen, listRev}
+use std.result.{Result, Ok, Err}
 use js.kernel.{
     handleNullRaw, handleGlobalRaw,
     isSentinelHandle, canDropHandle,
@@ -11,7 +12,8 @@ use js.kernel.{
 }
 use js.raw.{
     rawJsGlobal, rawJsGet, rawJsSet, rawJsDelete, rawJsHas, rawJsTypeof, rawJsIsNullish,
-    rawJsCall, rawJsNew,
+    rawJsStrictEq, rawJsInstanceOf, rawJsObjKeys, rawJsDefineProp,
+    rawJsCall, rawJsTryCall, rawJsNew, rawJsTryNew,
     rawJsFromStr, rawJsToStr, rawJsFromInt, rawJsToInt, rawJsFromFloat, rawJsToFloat,
     rawJsFromBool, rawJsToBool, rawJsFromBytes, rawJsToBytes,
     rawJsObjNew, rawJsArrNew, rawJsArrLen, rawJsArrGet, rawJsArrPush,
@@ -129,6 +131,40 @@ pub def deleteProp(h: JsHandle, prop: String): Bool = rawJsDelete(handleRaw(h), 
 pub def hasProp(h: JsHandle, prop: String): Bool = rawJsHas(handleRaw(h), prop)
 pub def typeofVal(h: JsHandle): String = rawJsTypeof(handleRaw(h))
 pub def isNullish(h: JsHandle): Bool = rawJsIsNullish(handleRaw(h))
+pub def isFunction(h: JsHandle): Bool = typeofVal(h) == "function"
+pub def strictEq(a: JsHandle, b: JsHandle): Bool = rawJsStrictEq(handleRaw(a), handleRaw(b))
+pub def instanceOfCtor(h: JsHandle, ctor: JsHandle): Bool = rawJsInstanceOf(handleRaw(h), handleRaw(ctor))
+
+/// Checks `h instanceof globalThis[ctorName]`.
+pub def instanceOf(h: JsHandle, ctorName: String): Bool = {
+    let ctor = global(ctorName);
+    defer drop(ctor);
+    instanceOfCtor(h, ctor)
+}
+
+/// Returns `Object.keys(h)` as a Sidra `List String`.
+pub def objKeys(h: JsHandle): List String = {
+    let arr = JsHandle(rawJsObjKeys(handleRaw(h)));
+    defer drop(arr);
+    let n = arrLen(arr);
+    let out = cell Nil;
+    let i = cell 0;
+    while (@i < n) {
+        let s = withHandle(arrGet(arr, @i), toStr);
+        out <- Cons(s, @out);
+        i <- @i + 1
+    };
+    listRev(@out)
+}
+
+/// Defines a configurable, enumerable accessor property on `obj`.
+/// Pass `jsNull()` for `getterFn` or `setterFn` to omit that accessor.
+pub def defineProp(obj: JsHandle, prop: String, getterFn: JsHandle, setterFn: JsHandle): Void =
+    rawJsDefineProp(handleRaw(obj), prop, handleRaw(getterFn), handleRaw(setterFn))
+
+/// Defines a read-only getter property on `obj`.
+pub def defineGetter(obj: JsHandle, prop: String, getterFn: JsHandle): Void =
+    defineProp(obj, prop, getterFn, jsNull())
 
 /// Convenience property setters that automatically drop the temporary value handle.
 pub def setStr(obj: JsHandle, prop: String, s: String): Void = {
@@ -196,6 +232,39 @@ pub def arrPushStr(arr: JsHandle, s: String): Void = {
 /// Allocates a JS `{ promise, resolve, reject }` deferred object handle.
 pub def jsDeferred(): JsHandle = JsHandle(rawJsDeferred())
 
+/// Allocates a JS `new Error(msg)`.
+pub def makeError(msg: String): JsHandle = {
+    let ctor = global("Error");
+    defer drop(ctor);
+    let m = fromStr(msg);
+    defer drop(m);
+    new1(ctor, m)
+}
+
+/// Allocates a JS `Object.assign(new Error(msg), { code })`.
+pub def makeErrorWithCode(msg: String, code: String): JsHandle = {
+    let err = makeError(msg);
+    if (strLen(code) > 0) setStr(err, "code", code);
+    err
+}
+
+/// Allocates a JS `new DOMException(msg, name)`.
+pub def makeDomException(msg: String, name: String): JsHandle = {
+    let ctor = global("DOMException");
+    defer drop(ctor);
+    let m = fromStr(msg);
+    defer drop(m);
+    let n = fromStr(name);
+    defer drop(n);
+    new2(ctor, m, n)
+}
+
+/// Converts a `Result a String` into `Result a JsHandle` by wrapping `Err(msg)` in `new Error(msg)`.
+pub def errToJs(r: Result a String): Result a JsHandle = match r {
+    Ok(v) -> Ok(v),
+    Err(msg) -> Err(makeError(msg)),
+}
+
 def packArgs(args: List JsHandle): MutArray Int = {
     let n = listLen(args);
     let arr: MutArray Int = arrayNew(n, 0);
@@ -205,6 +274,14 @@ def packArgs(args: List JsHandle): MutArray Int = {
         i <- @i + 1
     };
     arr
+}
+
+def unwrapTryPair(pairRaw: Int): Result JsHandle JsHandle = {
+    let pair = JsHandle(pairRaw);
+    defer drop(pair);
+    let ok = withHandle(arrGet(pair, 0), toBool);
+    let val = arrGet(pair, 1);
+    if (ok) Ok(val) else Err(val)
 }
 
 /// Invokes `target[method](...args)`. Pass `method = ""` to call `target(...args)` as a function.
@@ -251,6 +328,37 @@ pub def call4(
 pub def callFn(fnH: JsHandle, args: List JsHandle): JsHandle = call(fnH, "", args)
 pub def callFn0(fnH: JsHandle): JsHandle = call0(fnH, "")
 pub def callFn1(fnH: JsHandle, a0: JsHandle): JsHandle = call1(fnH, "", a0)
+pub def callFn2(fnH: JsHandle, a0: JsHandle, a1: JsHandle): JsHandle = call2(fnH, "", a0, a1)
+
+/// Exception-safe JS method/function call returning `Ok(resultHandle)` or `Err(thrownHandle)`.
+pub def tryCall(target: JsHandle, method: String, args: List JsHandle): Result JsHandle JsHandle =
+    unwrapTryPair(rawJsTryCall(handleRaw(target), method, packArgs(args)))
+
+pub def tryCall0(target: JsHandle, method: String): Result JsHandle JsHandle =
+    unwrapTryPair(rawJsTryCall(handleRaw(target), method, arrayNew(0, 0)))
+
+pub def tryCall1(target: JsHandle, method: String, a0: JsHandle): Result JsHandle JsHandle = {
+    let arr: MutArray Int = arrayNew(1, handleRaw(a0));
+    unwrapTryPair(rawJsTryCall(handleRaw(target), method, arr))
+}
+
+pub def tryCall2(target: JsHandle, method: String, a0: JsHandle, a1: JsHandle): Result JsHandle JsHandle = {
+    let arr: MutArray Int = arrayNew(2, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    unwrapTryPair(rawJsTryCall(handleRaw(target), method, arr))
+}
+
+pub def tryCall3(target: JsHandle, method: String, a0: JsHandle, a1: JsHandle, a2: JsHandle): Result JsHandle JsHandle = {
+    let arr: MutArray Int = arrayNew(3, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    arraySet(arr, 2, handleRaw(a2));
+    unwrapTryPair(rawJsTryCall(handleRaw(target), method, arr))
+}
+
+pub def tryCallFn(fnH: JsHandle, args: List JsHandle): Result JsHandle JsHandle = tryCall(fnH, "", args)
+pub def tryCallFn0(fnH: JsHandle): Result JsHandle JsHandle = tryCall0(fnH, "")
+pub def tryCallFn1(fnH: JsHandle, a0: JsHandle): Result JsHandle JsHandle = tryCall1(fnH, "", a0)
+pub def tryCallFn2(fnH: JsHandle, a0: JsHandle, a1: JsHandle): Result JsHandle JsHandle = tryCall2(fnH, "", a0, a1)
 
 /// Constructs a JS object via `new Ctor(...args)`.
 pub def newObj(ctor: JsHandle, args: List JsHandle): JsHandle =
@@ -268,4 +376,29 @@ pub def new2(ctor: JsHandle, a0: JsHandle, a1: JsHandle): JsHandle = {
     let arr: MutArray Int = arrayNew(2, handleRaw(a0));
     arraySet(arr, 1, handleRaw(a1));
     JsHandle(rawJsNew(handleRaw(ctor), arr))
+}
+
+/// Exception-safe constructor invocation (`new Ctor(...args)`).
+pub def tryNew(ctor: JsHandle, args: List JsHandle): Result JsHandle JsHandle =
+    unwrapTryPair(rawJsTryNew(handleRaw(ctor), packArgs(args)))
+
+pub def tryNew0(ctor: JsHandle): Result JsHandle JsHandle =
+    unwrapTryPair(rawJsTryNew(handleRaw(ctor), arrayNew(0, 0)))
+
+pub def tryNew1(ctor: JsHandle, a0: JsHandle): Result JsHandle JsHandle = {
+    let arr: MutArray Int = arrayNew(1, handleRaw(a0));
+    unwrapTryPair(rawJsTryNew(handleRaw(ctor), arr))
+}
+
+pub def tryNew2(ctor: JsHandle, a0: JsHandle, a1: JsHandle): Result JsHandle JsHandle = {
+    let arr: MutArray Int = arrayNew(2, handleRaw(a0));
+    arraySet(arr, 1, handleRaw(a1));
+    unwrapTryPair(rawJsTryNew(handleRaw(ctor), arr))
+}
+
+/// Performs `structuredClone(h)`, returning `Ok(cloned)` or `Err(errHandle)`.
+pub def jsClone(h: JsHandle): Result JsHandle JsHandle = {
+    let fnH = global("structuredClone");
+    defer drop(fnH);
+    tryCallFn1(fnH, h)
 }

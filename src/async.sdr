@@ -1,8 +1,8 @@
 /// Algebraic-effect async runtime over JS Promises, timers, and callbacks (`js.async`).
 ///
 /// Uses Sidra's Layer-3 algebraic effect (`JsAsync`) and first-class one-shot continuations
-/// (`Resume (Result JsHandle String) Void {}`), guarded by the formally verified state machine
-/// in `js.kernel` (`cbAction`, `cbNextState`, `cbPendingDelta`, `nextCallbackId`).
+/// (`Resume (Result JsHandle JsHandle) Void {}`), guarded by the formally verified state machine
+/// in `js.kernel` (`cbAction`, `cbNextState`, `cbPendingDelta`, `nextCallbackId`, `encodeCallFnResult`).
 
 use std.bytes.Bytes
 use std.list.{listRev}
@@ -10,8 +10,8 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use js.handle.{
-    JsHandle, handleRaw, handleFromRaw, drop,
-    global, get, call1, callFn0,
+    JsHandle, jsNull, handleRaw, handleFromRaw, drop,
+    global, get, call1, callFn0, callFn1,
     arrNew, arrLen, arrGet, arrPush,
     fromStr, toStr, toInt, toBool, toBytes, jsDeferred,
 }
@@ -20,8 +20,9 @@ use js.kernel.{
     EvRegister, EvResolve, EvReject, EvCancel,
     ActStore, ActResumeOk, ActResumeErr, ActDiscontinue,
     cbNextState, cbAction, cbPendingDelta, nextCallbackId,
+    encodeCallFnResult,
 }
-use js.raw.{rawJsAwait, rawJsSetTimeout, rawJsClearTimeout}
+use js.raw.{rawJsAwait, rawJsFn, rawJsSetTimeout, rawJsClearTimeout}
 
 // ============================================================================
 // Promise Handle & Layer-3 `JsAsync` Effect
@@ -61,21 +62,44 @@ pub def promiseReject(reason: String): Promise = {
 }
 
 /// Layer-3 algebraic effect suspending Sidra execution until a JS `Promise` settles.
+/// Preserves both fulfilled (`Ok(valH)`) and rejected (`Err(errH)`) JS object handles.
 pub effect JsAsync {
-    def awaitRaw(p: JsHandle): Result JsHandle String,
+    def awaitRaw(p: JsHandle): Result JsHandle JsHandle,
 }
 
-/// Awaits a `Promise`, automatically dropping the `Promise` handle on settlement or unwind.
-/// Caller owns the returned `Ok(JsHandle)` and should release it with `drop` or `withHandle`.
-pub def await(p: Promise): Result JsHandle String / JsAsync = {
+def errHandleToString(errH: JsHandle): String = {
+    let msg = toStr(errH);
+    drop(errH);
+    msg
+}
+
+/// Awaits a `Promise`, preserving the exact rejected JS `Error`/value handle on rejection.
+/// Automatically drops the `Promise` handle on settlement or unwind.
+/// Caller owns whichever handle (`Ok(valH)` or `Err(errH)`) is returned.
+pub def awaitResult(p: Promise): Result JsHandle JsHandle / JsAsync = {
     let h = promiseIntoHandle(p);
     defer drop(h);
     JsAsync.awaitRaw(h)
 }
 
+/// Awaits a borrowed `JsHandle`, preserving the exact rejected JS error handle.
+pub def awaitBorrowResult(p: JsHandle): Result JsHandle JsHandle / JsAsync =
+    JsAsync.awaitRaw(p)
+
+/// Awaits a `Promise`, automatically dropping the `Promise` handle on settlement or unwind.
+/// Caller owns the returned `Ok(JsHandle)` and should release it with `drop` or `withHandle`.
+pub def await(p: Promise): Result JsHandle String / JsAsync =
+    match awaitResult(p) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(errHandleToString(e)),
+    }
+
 /// Awaits a borrowed `JsHandle` (caller retains ownership of `p`).
 pub def awaitBorrow(p: JsHandle): Result JsHandle String / JsAsync =
-    JsAsync.awaitRaw(p)
+    match awaitBorrowResult(p) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(errHandleToString(e)),
+    }
 
 /// Awaits a `Promise` and immediately drops the resolved handle (for `Promise<void>` APIs).
 pub def awaitVoid(p: Promise): Result Void String / JsAsync = {
@@ -113,18 +137,22 @@ pub def awaitBytes(p: Promise): Result Bytes String / JsAsync = {
 }
 
 // ============================================================================
-// Continuation & Callback Registry (Verified State Machine Hot Path)
+// Continuation, Callback & JS Closure Registry (Verified State Machine Hot Path)
 // ============================================================================
+
+/// Opaque handle representing a registered Sidra closure exported as a JS function.
+pub opaque data ClosureId(Int) : Eq
 
 def gNextCbId: Cell Int = cell 1
 def gPendingAsyncCount: Cell Int = cell 0
 def gAsyncStates: Map Int CbState = mapNew()
-def gAsyncConts: Map Int (Resume (Result JsHandle String) Void {}) = mapNew()
+def gAsyncConts: Map Int (Resume (Result JsHandle JsHandle) Void {}) = mapNew()
 def gTaskActiveCb: Map Int Int = mapNew()
 def gCbTaskOwner: Map Int Int = mapNew()
 
 def gCallbacks: Map Int (JsHandle -> Void) = mapNew()
 def gCallbackOneshot: Map Int Bool = mapNew()
+def gFnCallbacks: Map Int (JsHandle -> Result JsHandle JsHandle) = mapNew()
 
 def allocCbId(): Int = {
     let id = @gNextCbId;
@@ -150,7 +178,39 @@ pub def unregisterHostCallback(cbId: Int): Void = {
     ()
 }
 
-def registerPendingCont(taskId: Int, k: Resume (Result JsHandle String) Void {}): Int = {
+/// Allocates a JS function handle backed by a Sidra closure receiving the JS `args` array.
+/// Returning `Ok(resH)` returns `resH` to JS (transferring ownership to the bridge);
+/// returning `Err(errH)` synchronously throws `errH` in JS (transferring ownership to the bridge).
+/// Release the returned `JsHandle` with `drop` and unregister the callback with `dropClosure(id)`.
+pub def jsClosure(handler: JsHandle -> Result JsHandle JsHandle): (JsHandle, ClosureId) = {
+    let id = allocCbId();
+    mapInsert(gFnCallbacks, id, handler);
+    (handleFromRaw(rawJsFn(id)), ClosureId(id))
+}
+
+/// Allocates a JS function handle backed by a void Sidra closure (`args -> Void`).
+pub def jsVoidClosure(handler: JsHandle -> Void): (JsHandle, ClosureId) =
+    jsClosure(args -> {
+        handler(args);
+        Ok(jsNull())
+    })
+
+/// Unregisters a Sidra closure created by `jsClosure` or `jsVoidClosure`.
+pub def dropClosure(id: ClosureId): Void = match id {
+    ClosureId(raw) -> {
+        let _ = mapRemove(gFnCallbacks, raw);
+        ()
+    },
+}
+
+/// Unregisters a list of closures.
+pub def dropClosures(ids: List ClosureId): Void = {
+    for id in ids {
+        dropClosure(id)
+    }
+}
+
+def registerPendingCont(taskId: Int, k: Resume (Result JsHandle JsHandle) Void {}): Int = {
     let cbId = allocCbId();
     let st = match mapGet(gAsyncStates, cbId) {
         Some(s) -> s,
@@ -196,6 +256,31 @@ pub def spawnAsync(body: () -> Void / JsAsync): Int = {
         },
     };
     taskId
+}
+
+/// Runs a `JsAsync` computation and returns an owned JS `Promise` handle that resolves
+/// with `Ok(valH)` or rejects with `Err(errH)` (ownership of `valH`/`errH` is consumed).
+pub def promiseFromAsync(body: () -> Result JsHandle JsHandle / JsAsync): JsHandle = {
+    let d = jsDeferred();
+    defer drop(d);
+    let p = get(d, "promise");
+    let resolve = get(d, "resolve");
+    let reject = get(d, "reject");
+    let _ = spawnAsync(() -> {
+        defer drop(resolve);
+        defer drop(reject);
+        match body() {
+            Ok(v) -> {
+                defer drop(v);
+                drop(callFn1(resolve, v))
+            },
+            Err(e) -> {
+                defer drop(e);
+                drop(callFn1(reject, e))
+            },
+        }
+    });
+    p
 }
 
 /// Cancels a suspended async task spawned by `spawnAsync`, unwinding its active `defer`s.
@@ -252,15 +337,12 @@ pub extern "__js_resume" def jsResume(cbId: Int, ok: Int, valHandle: Int): Void 
             gPendingAsyncCount <- @gPendingAsyncCount + cbPendingDelta(st, ev);
             let _ = mapRemove(gAsyncStates, cbId);
             clearTaskLink(cbId);
-            let errH = handleFromRaw(valHandle);
-            let errMsg = toStr(errH);
-            drop(errH);
             match mapGet(gAsyncConts, cbId) {
                 Some(k) -> {
                     let _ = mapRemove(gAsyncConts, cbId);
-                    resumeWith(k, Err(errMsg))
+                    resumeWith(k, Err(handleFromRaw(valHandle)))
                 },
-                None -> (),
+                None -> drop(handleFromRaw(valHandle)),
             }
         },
         _ -> drop(handleFromRaw(valHandle)),
@@ -280,6 +362,27 @@ pub extern "__js_callback" def jsCallback(cbId: Int, argHandle: Int): Void = {
                 _ -> (),
             };
             handler(arg)
+        },
+    }
+}
+
+/// Host callback entry invoked by `host/js_bridge.mjs` for `jsClosure` JS functions.
+/// Automatically drops `argsHandle` via `defer`; returns a verified signed handle ID
+/// (`>= 0` return value, `< 0` negated error handle to throw).
+pub extern "__js_call_fn" def jsCallFn(cbId: Int, argsHandle: Int): Int = {
+    let args = handleFromRaw(argsHandle);
+    defer drop(args);
+    match mapGet(gFnCallbacks, cbId) {
+        None -> 0,
+        Some(handler) -> match handler(args) {
+            Ok(resH) -> {
+                let raw = handleRaw(resH);
+                if (raw >= 0 && raw < 9223372036854775807) encodeCallFnResult(true, raw) else 0
+            },
+            Err(errH) -> {
+                let raw = handleRaw(errH);
+                if (raw >= 0 && raw < 9223372036854775807) encodeCallFnResult(false, raw) else -1
+            },
         },
     }
 }

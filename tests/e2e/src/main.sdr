@@ -16,17 +16,21 @@ use std.str.{intToStr, strContains}
 use js.{
     JsHandle, jsNull, jsGlobalThis, isSentinel, drop, withHandle, jsLiveCount,
     fromStr, toStr, fromInt, toInt, fromFloat, toFloat, fromBool, toBool, fromBytes, toBytes,
-    objNew, setStr, getStr, hasProp, deleteProp, typeofVal, isNullish,
-    Promise, promiseResolve, promiseReject,
-    JsAsync, await, awaitInt, awaitStr,
-    pendingAsyncCount, spawnAsync, cancelAsync,
+    objNew, get, setStr, getStr, getBool, hasProp, deleteProp, typeofVal, isNullish,
+    strictEq, instanceOf, objKeys, defineGetter, makeErrorWithCode,
+    arrGet, tryCallFn1, tryCall0, callFn1, call0, call1,
+    Promise, promiseResolve, promiseReject, promiseFromHandle,
+    JsAsync, await, awaitResult, awaitInt, awaitStr,
+    jsClosure, dropClosure, dropClosures,
+    pendingAsyncCount, spawnAsync, promiseFromAsync, cancelAsync,
     sleepMs, promiseAll, promiseRace,
     CryptoKey, CryptoKeyPair, cryptoKeyDrop, cryptoKeyPairDrop,
     getRandomBytes, sha256,
     generateEd25519, signEd25519, verifyEd25519, importRawEd25519PublicKey,
     generateX25519, deriveBitsX25519, importRawX25519PublicKey, exportRawKey,
     importRawAesGcmKey, aesGcmEncrypt, aesGcmDecrypt,
-    setTimeout, clearTimeout,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    nowMs, perfNowMs, readableStreamNew,
     eventTargetNew, eventTargetDrop, onEvent, offEvent, dispatchCustomEventStr,
     abortControllerNew, abortControllerDrop, abortControllerSignal,
     abortControllerAbortWithReason, abortSignalDrop,
@@ -306,6 +310,90 @@ def testEventsAndAbort(): Result Void String / JsAsync = {
     sleepMs(35)?;
     checkCond("active timer fired", @firedA)?;
     checkCond("cleared timer did not fire", !@firedB)?;
+
+    // 4d. setInterval & clearInterval + clocks
+    let ticks = cell 0;
+    let ivId = setInterval(10, () -> { ticks <- @ticks + 1 });
+    sleepMs(35)?;
+    clearInterval(ivId);
+    let snapTicks = @ticks;
+    sleepMs(25)?;
+    checkCond("interval ticked", snapTicks >= 1 && @ticks == snapTicks)?;
+    checkCond("clocks positive", nowMs() > 0.0 && perfNowMs() >= 0.0)?;
+
+    // 4e. jsClosure return/throw, tryCall, defineGetter, strictEq, instanceOf, objKeys
+    let (addFn, addId) = jsClosure(args -> {
+        let x = withHandle(arrGet(args, 0), toInt);
+        if (x < 0) Err(makeErrorWithCode("negative", "NEG_ERR"))
+        else Ok(fromInt(x + 10))
+    });
+    defer { dropClosure(addId); drop(addFn) };
+    let okRes = withHandle(fromInt(5), a -> tryCallFn1(addFn, a));
+    let okVal = match okRes {
+        Ok(h) -> { let v = toInt(h); drop(h); v },
+        Err(e) -> { drop(e); -1 },
+    };
+    checkCond("jsClosure ok return", okVal == 15)?;
+    let errRes = withHandle(fromInt(-1), a -> tryCallFn1(addFn, a));
+    let errCode = match errRes {
+        Ok(h) -> { drop(h); "" },
+        Err(e) -> {
+            defer drop(e);
+            let isErr = instanceOf(e, "Error");
+            if (isErr) getStr(e, "code") else ""
+        },
+    };
+    checkCond("jsClosure throw preserves code & Error", errCode == "NEG_ERR")?;
+
+    let box = objNew();
+    defer drop(box);
+    let (getFn, getId) = jsClosure(_ -> Ok(fromStr("prop-val")));
+    defer { dropClosure(getId); drop(getFn) };
+    defineGetter(box, "label", getFn);
+    checkCond("defineGetter works", getStr(box, "label") == "prop-val")?;
+    checkCond("strictEq self", strictEq(box, box))?;
+    let keys = objKeys(box);
+    checkCond("objKeys has label", match keys { Cons(k, Nil) -> k == "label", _ -> false })?;
+
+    // 4f. promiseFromAsync + awaitResult preserving Error.code
+    let pAsync = promiseFromAsync(() -> {
+        let _ = sleepMs(5);
+        Err(makeErrorWithCode("custom-fail", "E_CUSTOM"))
+    });
+    let rAsync = awaitResult(promiseFromHandle(pAsync));
+    let asyncCode = match rAsync {
+        Ok(h) -> { drop(h); "" },
+        Err(e) -> { defer drop(e); getStr(e, "code") },
+    };
+    checkCond("promiseFromAsync + awaitResult preserves error code", asyncCode == "E_CUSTOM")?;
+
+    // 4g. ReadableStream driven by Sidra closures
+    let ctrlCell: Cell (Option JsHandle) = cell None;
+    let (stream, streamClosures) = readableStreamNew(
+        ctrl -> {
+            let chunk = fromBytes(bytesFromString("hello-stream"));
+            defer drop(chunk);
+            drop(call1(ctrl, "enqueue", chunk));
+            drop(call0(ctrl, "close"));
+            drop(ctrl)
+        },
+        () -> (),
+        () -> (),
+    );
+    defer {
+        dropClosures(streamClosures);
+        drop(stream);
+        match @ctrlCell { Some(c) -> drop(c), None -> () }
+    };
+    let reader = call0(stream, "getReader");
+    defer drop(reader);
+    let r1 = await(promiseFromHandle(call0(reader, "read")))?;
+    defer drop(r1);
+    let r1Val = withHandle(get(r1, "value"), toBytes);
+    let r2 = await(promiseFromHandle(call0(reader, "read")))?;
+    defer drop(r2);
+    let r2Done = getBool(r2, "done");
+    checkCond("ReadableStream read chunk + EOF", bytesEq(r1Val, bytesFromString("hello-stream")) && r2Done)?;
     Ok(())
 }
 

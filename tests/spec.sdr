@@ -7,7 +7,7 @@ use std.str.intToStr
 use js.kernel.{
     handleNullRaw, handleGlobalRaw, handleFirstDynamicRaw,
     isSentinelHandle, canDropHandle, nextHandleId,
-    liveCountAfterAlloc, liveCountAfterDrop,
+    liveCountAfterAlloc, liveCountAfterDrop, encodeCallFnResult,
     CbState, CbIdle, CbPending, CbResolved, CbRejected, CbCancelled,
     CbEvent, EvRegister, EvResolve, EvReject, EvCancel,
     CbAction, ActStore, ActResumeOk, ActResumeErr, ActDiscontinue, ActIgnore,
@@ -68,7 +68,13 @@ def testHandleKernel(): Void = {
     // Dropping dynamic handles decrements live count to 0
     live <- liveCountAfterDrop(@live, 2);
     live <- liveCountAfterDrop(@live, 3);
-    assertEqInt("drop dynamics to zero", 0, @live)
+    assertEqInt("drop dynamics to zero", 0, @live);
+
+    // Closure result encoding
+    assertEqInt("encodeCallFnResult ok 0", 0, encodeCallFnResult(true, 0));
+    assertEqInt("encodeCallFnResult ok 7", 7, encodeCallFnResult(true, 7));
+    assertEqInt("encodeCallFnResult err sentinel", -1, encodeCallFnResult(false, 0));
+    assertEqInt("encodeCallFnResult err dynamic", -9, encodeCallFnResult(false, 9))
 }
 
 def testAsyncStateMachine(): Void = {

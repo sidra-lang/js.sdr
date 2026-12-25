@@ -60,6 +60,19 @@ pub verified def liveCountAfterDrop(live: Int, raw: Int): Int
     ensures res -> !canDropHandle(raw) ==> res == live
 = if (canDropHandle(raw)) live - 1 else live
 
+/// Encodes a `js_fn` callback outcome as a signed handle ID:
+/// - `isOk == true`: returns non-negative handle (`>= 0`) for normal return;
+/// - `isOk == false`: returns strictly negative handle (`<= -1`, `-raw` for dynamic handles) for throw.
+pub verified def encodeCallFnResult(isOk: Bool, raw: Int): Int
+    requires raw >= 0 && raw < 9223372036854775807
+    ensures res -> isOk ==> res == raw && res >= 0
+    ensures res -> !isOk ==> res < 0
+    ensures res -> (!isOk && canDropHandle(raw)) ==> res == -raw && res <= -2
+    ensures res -> (!isOk && !canDropHandle(raw)) ==> res == -1
+= if (isOk) raw
+  else if (canDropHandle(raw)) -raw
+  else -1
+
 // ============================================================================
 // 2. Async Continuation / Callback Lifecycle Kernel
 // ============================================================================

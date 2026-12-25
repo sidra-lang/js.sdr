@@ -10,9 +10,15 @@ pub extern "js_delete" def rawJsDelete(h: Int, prop: String): Bool
 pub extern "js_has" def rawJsHas(h: Int, prop: String): Bool
 pub extern "js_typeof" def rawJsTypeof(h: Int): String
 pub extern "js_is_nullish" def rawJsIsNullish(h: Int): Bool
+pub extern "js_strict_eq" def rawJsStrictEq(aH: Int, bH: Int): Bool
+pub extern "js_instanceof" def rawJsInstanceOf(h: Int, ctorH: Int): Bool
+pub extern "js_obj_keys" def rawJsObjKeys(h: Int): Int
+pub extern "js_define_prop" def rawJsDefineProp(objH: Int, prop: String, getH: Int, setH: Int): Void
 
 pub extern "js_call" def rawJsCall(targetH: Int, method: String, argsH: MutArray Int): Int
+pub extern "js_try_call" def rawJsTryCall(targetH: Int, method: String, argsH: MutArray Int): Int
 pub extern "js_new" def rawJsNew(ctorH: Int, argsH: MutArray Int): Int
+pub extern "js_try_new" def rawJsTryNew(ctorH: Int, argsH: MutArray Int): Int
 
 pub extern "js_from_str" def rawJsFromStr(s: String): Int
 pub extern "js_to_str" def rawJsToStr(h: Int): String
@@ -35,8 +41,11 @@ pub extern "js_deferred" def rawJsDeferred(): Int
 pub extern "js_await" def rawJsAwait(promiseH: Int, cbId: Int): Void
 pub extern "js_on" def rawJsOn(targetH: Int, event: String, cbId: Int): Void
 pub extern "js_off" def rawJsOff(cbId: Int): Void
+pub extern "js_fn" def rawJsFn(cbId: Int): Int
 pub extern "js_set_timeout" def rawJsSetTimeout(delayMs: Int, cbId: Int): Int
 pub extern "js_clear_timeout" def rawJsClearTimeout(timerId: Int): Void
+pub extern "js_set_interval" def rawJsSetInterval(delayMs: Int, cbId: Int): Int
+pub extern "js_clear_interval" def rawJsClearInterval(intervalId: Int): Void
 
 pub extern "js_drop" def rawJsDrop(h: Int): Void
 pub extern "js_live_count" def rawJsLiveCount(): Int

@@ -26,6 +26,7 @@ export function createJsBridge(globalObj = globalThis) {
   const table = new Map([[0, undefined], [1, globalObj]]);
   const listeners = new Map();
   const timers = new Map();
+  const intervals = new Map();
   let nextId = 2;
   let exports = null;
 
@@ -35,6 +36,12 @@ export function createJsBridge(globalObj = globalThis) {
     const id = nextId++;
     table.set(id, v);
     return BigInt(id);
+  };
+  const take = (h) => {
+    const id = Number(h);
+    const v = table.get(id);
+    if (id >= 2) table.delete(id);
+    return v;
   };
   const resolveArgs = (argsH) => {
     if (!argsH || argsH.length === 0) return [];
@@ -54,6 +61,12 @@ export function createJsBridge(globalObj = globalThis) {
     }
     exports.__js_callback(cid, argH);
   };
+  const callFn = (cid, argsH) => {
+    if (!exports || typeof exports.__js_call_fn !== "function") {
+      throw new Error("js.sdr bridge: exports.__js_call_fn not attached");
+    }
+    return exports.__js_call_fn(cid, argsH);
+  };
 
   const env = {
     js_global: (name) => (name === "" ? 1n : alloc(globalObj[name])),
@@ -63,12 +76,43 @@ export function createJsBridge(globalObj = globalThis) {
     js_has: (h, prop) => { const o = get(h); return o != null && prop in Object(o); },
     js_typeof: (h) => { const v = get(h); return v === null ? "null" : typeof v; },
     js_is_nullish: (h) => get(h) == null,
+    js_strict_eq: (aH, bH) => get(aH) === get(bH),
+    js_instanceof: (h, ctorH) => {
+      const c = get(ctorH);
+      return typeof c === "function" && get(h) instanceof c;
+    },
+    js_obj_keys: (h) => { const o = get(h); return alloc(o != null ? Object.keys(o) : []); },
+    js_define_prop: (objH, prop, getH, setH) => {
+      const o = get(objH);
+      if (o == null) return;
+      const desc = { configurable: true, enumerable: true };
+      const getter = get(getH), setter = get(setH);
+      if (typeof getter === "function") desc.get = getter;
+      if (typeof setter === "function") desc.set = setter;
+      Object.defineProperty(o, prop, desc);
+    },
     js_call: (targetH, method, argsH) => {
       const target = get(targetH);
       const args = resolveArgs(argsH);
       return alloc(method === "" ? target(...args) : target[method](...args));
     },
+    js_try_call: (targetH, method, argsH) => {
+      try {
+        const target = get(targetH);
+        const args = resolveArgs(argsH);
+        return alloc([true, method === "" ? target(...args) : target[method](...args)]);
+      } catch (e) {
+        return alloc([false, e]);
+      }
+    },
     js_new: (ctorH, argsH) => alloc(Reflect.construct(get(ctorH), resolveArgs(argsH))),
+    js_try_new: (ctorH, argsH) => {
+      try {
+        return alloc([true, Reflect.construct(get(ctorH), resolveArgs(argsH))]);
+      } catch (e) {
+        return alloc([false, e]);
+      }
+    },
     js_from_str: (s) => alloc(String(s)),
     js_to_str: (h) => {
       const v = get(h);
@@ -115,15 +159,36 @@ export function createJsBridge(globalObj = globalThis) {
         listeners.delete(idNum);
       }
     },
+    js_fn: (cbId) => {
+      const cid = BigInt(cbId);
+      return alloc(function (...args) {
+        const resH = callFn(cid, alloc(args));
+        if (resH < 0n) {
+          const errId = -resH;
+          throw errId >= 2n ? take(errId) : new Error("js.sdr closure error");
+        }
+        return take(resH);
+      });
+    },
     js_set_timeout: (delayMs, cbId) => {
       const idNum = Number(cbId), cid = BigInt(cbId);
-      const tid = setTimeout(() => { timers.delete(idNum); invokeCb(cid, 0n); }, Number(delayMs));
+      const tid = globalObj.setTimeout(() => { timers.delete(idNum); invokeCb(cid, 0n); }, Number(delayMs));
       timers.set(idNum, tid);
       return cid;
     },
     js_clear_timeout: (timerId) => {
       const idNum = Number(timerId), tid = timers.get(idNum);
-      if (tid !== undefined) { clearTimeout(tid); timers.delete(idNum); }
+      if (tid !== undefined) { globalObj.clearTimeout(tid); timers.delete(idNum); }
+    },
+    js_set_interval: (delayMs, cbId) => {
+      const idNum = Number(cbId), cid = BigInt(cbId);
+      const tid = globalObj.setInterval(() => { invokeCb(cid, 0n); }, Number(delayMs));
+      intervals.set(idNum, tid);
+      return cid;
+    },
+    js_clear_interval: (intervalId) => {
+      const idNum = Number(intervalId), tid = intervals.get(idNum);
+      if (tid !== undefined) { globalObj.clearInterval(tid); intervals.delete(idNum); }
     },
     js_drop: (h) => { const id = Number(h); if (id >= 2) table.delete(id); },
     js_live_count: () => BigInt(table.size - 2),
@@ -137,6 +202,9 @@ export function createJsBridge(globalObj = globalThis) {
       return exports;
     },
     installGlobal() { Object.assign(globalObj, env); },
+    put(v) { return alloc(v); },
+    get(h) { return get(h); },
+    take(h) { return take(h); },
     liveCount() { return table.size - 2; },
   };
 }

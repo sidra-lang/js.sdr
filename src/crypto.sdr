@@ -32,6 +32,9 @@ pub data CryptoKeyPair {
 /// Unwraps the underlying `JsHandle` (borrowing without transferring ownership).
 pub def cryptoKeyHandle(k: CryptoKey): JsHandle = match k { CryptoKey(h) -> h }
 
+/// Wraps an existing JS `CryptoKey` handle (borrowing or owning per caller discipline).
+pub def cryptoKeyFromHandle(h: JsHandle): CryptoKey = CryptoKey(h)
+
 /// Releases a `CryptoKey` handle back to the host bridge.
 pub def cryptoKeyDrop(k: CryptoKey): Void = drop(cryptoKeyHandle(k))
 

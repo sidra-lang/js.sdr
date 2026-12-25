@@ -1,30 +1,39 @@
 /// Strongly-typed browser / Node / Workers Web API wrappers (`js.web`).
 ///
-/// Covers `Timer`, `EventTarget`, `AbortController`/`AbortSignal`, `Fetch`, `WebSocket`,
-/// and WebRTC (`RtcPeerConnection`, `RtcDataChannel`), maintaining deterministic zero-leak
-/// handle discipline via `defer drop(...)`.
+/// Covers `Timer`, `Interval`, clocks, `EventTarget`, `AbortController`/`AbortSignal`,
+/// `Fetch`, `ReadableStream`, `IndexedDB`, `WebLocks`, `WebSocket`, and WebRTC
+/// (`RtcPeerConnection`, `RtcDataChannel`), maintaining deterministic zero-leak handle discipline.
 
 use std.bytes.Bytes
 use std.option.{Option, Some, None}
-use std.result.{Result, Ok}
+use std.result.{Result, Ok, Err}
 use js.handle.{
-    JsHandle, handleRaw, drop,
-    global, get, set, setStr, getStr, getInt, getBool, isNullish,
-    objNew, fromStr, toStr, toBool, fromBytes,
-    call0, call1, call2, new0, new1, new2,
+    JsHandle, jsNull, handleRaw, drop, withHandle,
+    global, get, set, setStr, setInt, setBool, getStr, getInt, getBool, isNullish, isFunction,
+    objNew, arrNew, arrGet, arrPush,
+    fromStr, toStr, fromInt, toFloat, fromBool, toBool, fromBytes,
+    call0, call1, call2, call3, callFn0, callFn1, tryCall0, tryCall2,
+    new0, new1, new2, jsDeferred, makeError,
 }
-use js.raw.{rawJsOn, rawJsOff, rawJsSetTimeout, rawJsClearTimeout}
+use js.raw.{
+    rawJsOn, rawJsOff,
+    rawJsSetTimeout, rawJsClearTimeout,
+    rawJsSetInterval, rawJsClearInterval,
+}
 use js.async.{
-    JsAsync, promiseFromHandle, await, awaitVoid, awaitStr, awaitBytes,
-    registerHostCallback, unregisterHostCallback,
+    JsAsync, ClosureId, promiseFromHandle, await, awaitResult, awaitVoid, awaitStr, awaitBytes,
+    registerHostCallback, unregisterHostCallback, jsClosure, jsVoidClosure, dropClosure,
 }
 
 // ============================================================================
-// Timers (`setTimeout` / `clearTimeout`)
+// Timers (`setTimeout` / `clearTimeout` / `setInterval` / `clearInterval`) & Clocks
 // ============================================================================
 
-/// Opaque handle representing a scheduled host timer.
+/// Opaque handle representing a scheduled host timeout.
 pub opaque data TimerId(Int) : Eq
+
+/// Opaque handle representing a scheduled repeating host interval.
+pub opaque data IntervalId(Int) : Eq
 
 /// Schedules a one-shot timer firing `onFire()` after `delayMs` milliseconds.
 pub def setTimeout(delayMs: Int, onFire: () -> Void): TimerId = {
@@ -38,6 +47,42 @@ pub def clearTimeout(id: TimerId): Void = match id {
         rawJsClearTimeout(raw);
         unregisterHostCallback(raw)
     },
+}
+
+/// Schedules a repeating interval firing `onTick()` every `delayMs` milliseconds.
+pub def setInterval(delayMs: Int, onTick: () -> Void): IntervalId = {
+    let cbId = registerHostCallback(false, _ -> onTick());
+    IntervalId(rawJsSetInterval(delayMs, cbId))
+}
+
+/// Cancels a repeating interval and releases its callback entry.
+pub def clearInterval(id: IntervalId): Void = match id {
+    IntervalId(raw) -> {
+        rawJsClearInterval(raw);
+        unregisterHostCallback(raw)
+    },
+}
+
+/// Returns `Date.now()` in milliseconds from `globalObj`.
+pub def nowMs(): Float = {
+    let d = global("Date");
+    defer drop(d);
+    withHandle(call0(d, "now"), toFloat)
+}
+
+/// Returns `performance.now()` in milliseconds from `globalObj` (falling back to `Date.now()`).
+pub def perfNowMs(): Float = {
+    let p = global("performance");
+    defer drop(p);
+    if (isNullish(p)) nowMs()
+    else withHandle(call0(p, "now"), toFloat)
+}
+
+/// Returns `Math.random()` in `[0, 1)`.
+pub def mathRandom(): Float = {
+    let m = global("Math");
+    defer drop(m);
+    withHandle(call0(m, "random"), toFloat)
 }
 
 // ============================================================================
@@ -145,6 +190,10 @@ pub def abortControllerSignal(c: AbortController): AbortSignal =
 pub def abortControllerAbort(c: AbortController): Void =
     drop(call0(abortControllerHandle(c), "abort"))
 
+/// Signals abort on `controller` with an arbitrary JS handle `reason` (caller retains ownership).
+pub def abortControllerAbortWith(c: AbortController, reason: JsHandle): Void =
+    drop(call1(abortControllerHandle(c), "abort", reason))
+
 /// Signals abort on `controller` with a string `reason`.
 pub def abortControllerAbortWithReason(c: AbortController, reason: String): Void = {
     let r = fromStr(reason);
@@ -153,6 +202,7 @@ pub def abortControllerAbortWithReason(c: AbortController, reason: String): Void
 }
 
 pub def abortSignalHandle(s: AbortSignal): JsHandle = match s { AbortSignal(h) -> h }
+pub def abortSignalFromHandle(h: JsHandle): AbortSignal = AbortSignal(h)
 pub def abortSignalDrop(s: AbortSignal): Void = drop(abortSignalHandle(s))
 
 pub def withAbortSignal(s: AbortSignal, body: AbortSignal -> a / e): a / e = {
@@ -174,6 +224,218 @@ pub def abortSignalReason(s: AbortSignal): Option String = {
 pub def abortSignalAsEventTarget(s: AbortSignal): EventTarget =
     EventTarget(abortSignalHandle(s))
 
+/// Calls `AbortSignal.any(signals)` and returns an owned `JsHandle` to the composite `AbortSignal`.
+pub def abortSignalAny(signals: List JsHandle): JsHandle = {
+    let ctor = global("AbortSignal");
+    defer drop(ctor);
+    let arr = arrNew();
+    defer drop(arr);
+    for s in signals {
+        if (!isNullish(s)) arrPush(arr, s)
+    };
+    call1(ctor, "any", arr)
+}
+
+/// Calls `AbortSignal.timeout(ms)` and returns an owned `JsHandle` to the timeout `AbortSignal`.
+pub def abortSignalTimeout(ms: Int): JsHandle = {
+    let ctor = global("AbortSignal");
+    defer drop(ctor);
+    let msH = fromInt(ms);
+    defer drop(msH);
+    call1(ctor, "timeout", msH)
+}
+
+/// Calls `signal.throwIfAborted()` if `sig` is non-nullish, returning `Err(reason)` if aborted.
+pub def abortSignalThrowIfAborted(sig: JsHandle): Result Void JsHandle =
+    if (isNullish(sig)) Ok(())
+    else match tryCall0(sig, "throwIfAborted") {
+        Ok(v) -> { drop(v); Ok(()) },
+        Err(e) -> Err(e),
+    }
+
+// ============================================================================
+// ReadableStream
+// ============================================================================
+
+/// Creates a `new ReadableStream({ start, pull, cancel })`, returning the owned stream handle
+/// and the `ClosureId`s to unregister with `dropClosures` once the stream closes or cancels.
+pub def readableStreamNew(
+    onStart: JsHandle -> Void,
+    onPull: () -> Void,
+    onCancel: () -> Void,
+): (JsHandle, List ClosureId) = {
+    let src = objNew();
+    defer drop(src);
+    let (startFn, idStart) = jsVoidClosure(args -> {
+        let ctrl = arrGet(args, 0);
+        onStart(ctrl)
+    });
+    defer drop(startFn);
+    let (pullFn, idPull) = jsVoidClosure(_ -> onPull());
+    defer drop(pullFn);
+    let (cancelFn, idCancel) = jsVoidClosure(_ -> onCancel());
+    defer drop(cancelFn);
+    set(src, "start", startFn);
+    set(src, "pull", pullFn);
+    set(src, "cancel", cancelFn);
+    let ctor = global("ReadableStream");
+    defer drop(ctor);
+    (new1(ctor, src), [idStart, idPull, idCancel])
+}
+
+// ============================================================================
+// IndexedDB & Web Locks
+// ============================================================================
+
+/// Awaits an `IDBRequest` (`onsuccess` / `onerror`) returning `Ok(req.result)` or `Err(req.error)`.
+pub def idbRequestAwait(req: JsHandle): Result JsHandle JsHandle / JsAsync = {
+    let d = jsDeferred();
+    defer drop(d);
+    let p = get(d, "promise");
+    let resolve = get(d, "resolve");
+    let reject = get(d, "reject");
+    let (okFn, okId) = jsVoidClosure(_ -> {
+        let res = get(req, "result");
+        defer drop(res);
+        drop(callFn1(resolve, res))
+    });
+    defer drop(okFn);
+    let (errFn, errId) = jsVoidClosure(_ -> {
+        let err = get(req, "error");
+        defer drop(err);
+        drop(callFn1(reject, err))
+    });
+    defer drop(errFn);
+    defer {
+        dropClosure(okId);
+        dropClosure(errId);
+        drop(resolve);
+        drop(reject)
+    };
+    set(req, "onsuccess", okFn);
+    set(req, "onerror", errFn);
+    awaitResult(promiseFromHandle(p))
+}
+
+/// Deletes an IndexedDB database by name, invoking `onBlocked()` if blocked by another tab.
+pub def idbDeleteDatabase(name: String, onBlocked: () -> Void): Result Void JsHandle / JsAsync = {
+    let idb = global("indexedDB");
+    defer drop(idb);
+    let nameH = fromStr(name);
+    defer drop(nameH);
+    let req = call1(idb, "deleteDatabase", nameH);
+    defer drop(req);
+    let (blkFn, blkId) = jsVoidClosure(_ -> onBlocked());
+    defer drop(blkFn);
+    defer dropClosure(blkId);
+    set(req, "onblocked", blkFn);
+    let v = idbRequestAwait(req)?;
+    drop(v);
+    Ok(())
+}
+
+/// Returns `true` if `navigator.locks.request` is available in this runtime.
+pub def webLocksAvailable(): Bool = {
+    let nav = global("navigator");
+    defer drop(nav);
+    if (isNullish(nav)) false
+    else {
+        let locks = get(nav, "locks");
+        defer drop(locks);
+        if (isNullish(locks)) false
+        else withHandle(get(locks, "request"), isFunction)
+    }
+}
+
+/// Attempts to acquire an exclusive Web Lock `{ ifAvailable: true }` held until `holdSignal` aborts.
+/// Returns `Ok(true)` if acquired, `Ok(false)` if unavailable, or `Err(errH)` on host error.
+pub def webLocksRequestIfAvailable(name: String, holdSignal: JsHandle): Result Bool JsHandle / JsAsync = {
+    let nav = global("navigator");
+    defer drop(nav);
+    let locks = get(nav, "locks");
+    defer drop(locks);
+    if (isNullish(locks)) Err(makeError("navigator.locks unavailable"))
+    else {
+        let d = jsDeferred();
+        defer drop(d);
+        let p = get(d, "promise");
+        let resolve = get(d, "resolve");
+        let reject = get(d, "reject");
+        let holdSubCell: Cell (Option EventSubscription) = cell None;
+        let holdDoneCell: Cell (Option JsHandle) = cell None;
+        let (cbFn, cbId) = jsClosure(args -> {
+            let lock = arrGet(args, 0);
+            defer drop(lock);
+            let got = !isNullish(lock);
+            let gotH = fromBool(got);
+            defer drop(gotH);
+            drop(callFn1(resolve, gotH));
+            if (got) {
+                let hd = jsDeferred();
+                defer drop(hd);
+                let hp = get(hd, "promise");
+                let hDone = get(hd, "resolve");
+                if (getBool(holdSignal, "aborted")) {
+                    drop(callFn0(hDone));
+                    drop(hDone)
+                } else {
+                    holdDoneCell <- Some(hDone);
+                    let sub = onEvent(eventTargetFromHandle(holdSignal), "abort", _ -> {
+                        match @holdSubCell {
+                            Some(s) -> {
+                                holdSubCell <- None;
+                                offEvent(s)
+                            },
+                            None -> (),
+                        };
+                        match @holdDoneCell {
+                            Some(r) -> {
+                                holdDoneCell <- None;
+                                drop(callFn0(r));
+                                drop(r)
+                            },
+                            None -> (),
+                        }
+                    });
+                    holdSubCell <- Some(sub)
+                };
+                Ok(hp)
+            } else {
+                Ok(jsNull())
+            }
+        });
+        defer drop(cbFn);
+        let nameH = fromStr(name);
+        defer drop(nameH);
+        let opts = objNew();
+        defer drop(opts);
+        setBool(opts, "ifAvailable", true);
+        let reqP = call3(locks, "request", nameH, opts, cbFn);
+        defer drop(reqP);
+        // Attach rejection forwarder on reqP so lock request errors reject `p`
+        let (rejFn, rejId) = jsVoidClosure(args -> {
+            let e = arrGet(args, 0);
+            defer drop(e);
+            drop(callFn1(reject, e))
+        });
+        defer drop(rejFn);
+        drop(call1(reqP, "catch", rejFn));
+        let res = awaitResult(promiseFromHandle(p));
+        dropClosure(cbId);
+        dropClosure(rejId);
+        drop(resolve);
+        drop(reject);
+        match res {
+            Ok(v) -> {
+                let acquired = toBool(v);
+                drop(v);
+                Ok(acquired)
+            },
+            Err(e) -> Err(e),
+        }
+    }
+}
+
 // ============================================================================
 // Fetch API
 // ============================================================================
@@ -190,6 +452,7 @@ pub data FetchInit {
 pub opaque data FetchResponse(JsHandle) : Eq
 
 pub def responseHandle(r: FetchResponse): JsHandle = match r { FetchResponse(h) -> h }
+pub def responseFromHandle(h: JsHandle): FetchResponse = FetchResponse(h)
 pub def responseDrop(r: FetchResponse): Void = drop(responseHandle(r))
 
 pub def withResponse(r: FetchResponse, body: FetchResponse -> a / e): a / e = {
@@ -234,6 +497,13 @@ pub def fetchWith(url: String, init: FetchInit): Result FetchResponse String / J
     Ok(FetchResponse(respH))
 }
 
+/// Invokes a custom `fetchImpl(url, opts)` preserving exact JS rejection handles.
+pub def fetchRaw(fetchFn: JsHandle, urlH: JsHandle, optsH: JsHandle): Result JsHandle JsHandle / JsAsync =
+    match tryCall2(fetchFn, "", urlH, optsH) {
+        Ok(pH) -> awaitResult(promiseFromHandle(pH)),
+        Err(e) -> Err(e),
+    }
+
 pub def responseOk(r: FetchResponse): Bool = getBool(responseHandle(r), "ok")
 pub def responseStatus(r: FetchResponse): Int = getInt(responseHandle(r), "status")
 pub def responseStatusText(r: FetchResponse): String = getStr(responseHandle(r), "statusText")
@@ -270,6 +540,7 @@ pub def webSocketNew(url: String): WebSocket = {
 }
 
 pub def webSocketHandle(ws: WebSocket): JsHandle = match ws { WebSocket(h) -> h }
+pub def webSocketFromHandle(h: JsHandle): WebSocket = WebSocket(h)
 pub def webSocketDrop(ws: WebSocket): Void = drop(webSocketHandle(ws))
 
 pub def withWebSocket(ws: WebSocket, body: WebSocket -> a / e): a / e = {
@@ -316,6 +587,7 @@ pub def rtcPeerConnectionNew(config: JsHandle): RtcPeerConnection = {
 }
 
 pub def rtcPeerHandle(pc: RtcPeerConnection): JsHandle = match pc { RtcPeerConnection(h) -> h }
+pub def rtcPeerFromHandle(h: JsHandle): RtcPeerConnection = RtcPeerConnection(h)
 pub def rtcPeerDrop(pc: RtcPeerConnection): Void = drop(rtcPeerHandle(pc))
 
 pub def withRtcPeerConnection(pc: RtcPeerConnection, body: RtcPeerConnection -> a / e): a / e = {
@@ -352,6 +624,10 @@ pub def rtcSetRemoteDescription(pc: RtcPeerConnection, desc: JsHandle): Result V
 pub def rtcAddIceCandidate(pc: RtcPeerConnection, candidate: JsHandle): Result Void String / JsAsync =
     awaitVoid(promiseFromHandle(call1(rtcPeerHandle(pc), "addIceCandidate", candidate)))
 
+/// Calls `pc.getStats()` and returns the owned `RTCStatsReport` handle.
+pub def rtcGetStats(pc: RtcPeerConnection): Result JsHandle String / JsAsync =
+    await(promiseFromHandle(call0(rtcPeerHandle(pc), "getStats")))
+
 pub def rtcConnectionState(pc: RtcPeerConnection): String = getStr(rtcPeerHandle(pc), "connectionState")
 pub def rtcIceConnectionState(pc: RtcPeerConnection): String = getStr(rtcPeerHandle(pc), "iceConnectionState")
 pub def rtcClose(pc: RtcPeerConnection): Void = drop(call0(rtcPeerHandle(pc), "close"))
@@ -370,6 +646,11 @@ pub def withRtcDataChannel(dc: RtcDataChannel, body: RtcDataChannel -> a / e): a
 
 pub def rtcDataChannelLabel(dc: RtcDataChannel): String = getStr(rtcDataChannelHandle(dc), "label")
 pub def rtcDataChannelReadyState(dc: RtcDataChannel): String = getStr(rtcDataChannelHandle(dc), "readyState")
+pub def rtcDataChannelBufferedAmount(dc: RtcDataChannel): Int = getInt(rtcDataChannelHandle(dc), "bufferedAmount")
+pub def rtcDataChannelSetLowThreshold(dc: RtcDataChannel, bytes: Int): Void =
+    setInt(rtcDataChannelHandle(dc), "bufferedAmountLowThreshold", bytes)
+pub def rtcDataChannelSetBinaryType(dc: RtcDataChannel, ty: String): Void =
+    setStr(rtcDataChannelHandle(dc), "binaryType", ty)
 
 pub def rtcDataChannelSendText(dc: RtcDataChannel, text: String): Void = {
     let t = fromStr(text);
