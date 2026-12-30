@@ -3,7 +3,8 @@
 /// Re-exported in full by the package root `js`.
 
 use std.bytes.{Bytes, bytesLen, bytesGet}
-use std.list.{listLen, listRev}
+use std.list.listRev
+use std.control.len
 use std.result.{Result, Ok, Err}
 use js.kernel.{
     handleNullRaw, handleGlobalRaw,
@@ -266,7 +267,7 @@ pub def errToJs(r: Result a String): Result a JsHandle = match r {
 }
 
 def packArgs(args: List JsHandle): MutArray Int = {
-    let n = listLen(args);
+    let n = len(args);
     let arr: MutArray Int = arrayNew(n, 0);
     let i = cell 0;
     for h in args {
