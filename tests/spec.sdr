@@ -142,18 +142,20 @@ def testBase64Codec(): Void = {
 
   // Full 0..255 binary round-trip (including NUL and high bytes)
   let allBytes = bytesNew();
-  let i = cell 0;
-  while (@i < 256) {
-    bytesPushByte(allBytes, @i);
-    i <- @i + 1
+  for (i = 0) {
+    if (i < 256) {
+      bytesPushByte(allBytes, i);
+      continue(i + 1)
+    } else ()
   };
   let enc = encodeBase64(allBytes);
   let dec = decodeBase64(enc);
   assertEqInt("all 256 len", 256, bytesLen(dec));
-  let j = cell 0;
-  while (@j < 256) {
-    assertEqInt("all 256 byte", @j, bytesGet(dec, @j));
-    j <- @j + 1
+  for (j = 0) {
+    if (j < 256) {
+      assertEqInt("all 256 byte", j, bytesGet(dec, j));
+      continue(j + 1)
+    } else ()
   };
 
   assertEqInt("b64DecodeChar A", 0, b64DecodeChar(65));

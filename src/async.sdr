@@ -434,13 +434,12 @@ pub def promiseAll(ps: List Promise): Result (List JsHandle) String / JsAsync = 
   let resArr = await(allP)?;
   defer drop(resArr);
   let n = arrLen(resArr);
-  let out = cell Nil;
-  let i = cell 0;
-  while (@i < n) {
-    out <- Cons(arrGet(resArr, @i), @out);
-    i <- @i + 1
-  };
-  Ok(listRev(@out))
+  let out =
+    for (i = 0, acc: List JsHandle = Nil) {
+      if (i < n) continue(i + 1, Cons(arrGet(resArr, i), acc))
+      else acc
+    };
+  Ok(listRev(out))
 }
 
 /// Awaits the first `Promise` to settle via `Promise.race`.

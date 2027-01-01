@@ -208,34 +208,35 @@ pub def encodeBase64(buf: Bytes): String = {
     ""
   } else {
     let out = bytesWithCap(((n + 2) / 3) * 4);
-    let i = cell 0;
-    while (@i < n) {
-      let b0 = bytesGet(buf, @i) & 255;
-      let rem = n - @i;
-      if (rem >= 3) {
-        let b1 = bytesGet(buf, @i + 1) & 255;
-        let b2 = bytesGet(buf, @i + 2) & 255;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        bytesPushByte(out, b64EncodeByte((triple >>> 18) & 63));
-        bytesPushByte(out, b64EncodeByte((triple >>> 12) & 63));
-        bytesPushByte(out, b64EncodeByte((triple >>> 6) & 63));
-        bytesPushByte(out, b64EncodeByte(triple & 63));
-        i <- @i + 3
-      } else if (rem == 2) {
-        let b1 = bytesGet(buf, @i + 1) & 255;
-        let pair = (b0 << 10) | (b1 << 2);
-        bytesPushByte(out, b64EncodeByte((pair >>> 12) & 63));
-        bytesPushByte(out, b64EncodeByte((pair >>> 6) & 63));
-        bytesPushByte(out, b64EncodeByte(pair & 63));
-        bytesPushByte(out, 61);
-        i <- @i + 2
-      } else {
-        bytesPushByte(out, b64EncodeByte((b0 >>> 2) & 63));
-        bytesPushByte(out, b64EncodeByte((b0 & 3) << 4));
-        bytesPushByte(out, 61);
-        bytesPushByte(out, 61);
-        i <- @i + 1
-      }
+    for (i = 0) {
+      if (i < n) {
+        let b0 = bytesGet(buf, i) & 255;
+        let rem = n - i;
+        if (rem >= 3) {
+          let b1 = bytesGet(buf, i + 1) & 255;
+          let b2 = bytesGet(buf, i + 2) & 255;
+          let triple = (b0 << 16) | (b1 << 8) | b2;
+          bytesPushByte(out, b64EncodeByte((triple >>> 18) & 63));
+          bytesPushByte(out, b64EncodeByte((triple >>> 12) & 63));
+          bytesPushByte(out, b64EncodeByte((triple >>> 6) & 63));
+          bytesPushByte(out, b64EncodeByte(triple & 63));
+          continue(i + 3)
+        } else if (rem == 2) {
+          let b1 = bytesGet(buf, i + 1) & 255;
+          let pair = (b0 << 10) | (b1 << 2);
+          bytesPushByte(out, b64EncodeByte((pair >>> 12) & 63));
+          bytesPushByte(out, b64EncodeByte((pair >>> 6) & 63));
+          bytesPushByte(out, b64EncodeByte(pair & 63));
+          bytesPushByte(out, 61);
+          continue(i + 2)
+        } else {
+          bytesPushByte(out, b64EncodeByte((b0 >>> 2) & 63));
+          bytesPushByte(out, b64EncodeByte((b0 & 3) << 4));
+          bytesPushByte(out, 61);
+          bytesPushByte(out, 61);
+          continue(i + 1)
+        }
+      } else ()
     };
     bytesToString(out)
   }
@@ -249,25 +250,28 @@ pub def decodeBase64(s: String): Bytes = {
   } else {
     let cap = if (n <= 1073741824) b64DecodedBound(n) else 0;
     let out = bytesWithCap(cap);
-    let acc = cell 0;
-    let bits = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-      let ch = strByteAt(s, @i) & 255;
-      if (ch == 61) {
-        i <- n
-      } else {
-        let v = b64DecodeChar(ch);
-        if (v >= 0) {
-          acc <- (@acc << 6) | v;
-          bits <- @bits + 6;
-          if (@bits >= 8) {
-            bits <- @bits - 8;
-            bytesPushByte(out, (@acc >>> @bits) & 255)
+    for (i = 0, acc = 0, bits = 0) {
+      if (i < n) {
+        let ch = strByteAt(s, i) & 255;
+        if (ch == 61) {
+          ()
+        } else {
+          let v = b64DecodeChar(ch);
+          if (v >= 0) {
+            let nextAcc = (acc << 6) | v;
+            let nextBits = bits + 6;
+            if (nextBits >= 8) {
+              let remBits = nextBits - 8;
+              bytesPushByte(out, (nextAcc >>> remBits) & 255);
+              continue(i + 1, nextAcc, remBits)
+            } else {
+              continue(i + 1, nextAcc, nextBits)
+            }
+          } else {
+            continue(i + 1, acc, bits)
           }
-        };
-        i <- @i + 1
-      }
+        }
+      } else ()
     };
     out
   }

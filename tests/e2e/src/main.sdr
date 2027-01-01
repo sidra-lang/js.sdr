@@ -53,13 +53,13 @@ def bytesEq(a: Bytes, b: Bytes): Bool = {
   if (na != nb) {
     false
   } else {
-    let ok = cell true;
-    let i = cell 0;
-    while (@i < na && @ok) {
-      if (bytesGet(a, @i) != bytesGet(b, @i)) ok <- false;
-      i <- @i + 1
-    };
-    @ok
+    let ok =
+      for (i = 0) {
+        if (i < na) {
+          if (bytesGet(a, i) != bytesGet(b, i)) false else continue(i + 1)
+        } else true
+      };
+    ok
   }
 }
 
@@ -184,13 +184,13 @@ def testWebCrypto(): Result Void String / JsAsync = {
   // 3a. CSPRNG
   let rnd = getRandomBytes(32);
   checkCond("getRandomBytes len 32", bytesLen(rnd) == 32)?;
-  let anyNonZero = cell false;
-  let ri = cell 0;
-  while (@ri < 32) {
-    if (bytesGet(rnd, @ri) != 0) anyNonZero <- true;
-    ri <- @ri + 1
-  };
-  checkCond("getRandomBytes non-zero", @anyNonZero)?;
+  let anyNonZero =
+    for (ri = 0) {
+      if (ri < 32) {
+        if (bytesGet(rnd, ri) != 0) true else continue(ri + 1)
+      } else false
+    };
+  checkCond("getRandomBytes non-zero", anyNonZero)?;
 
   // 3b. SHA-256("abc") == ba7816bf... == ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=
   let digest = sha256(bytesFromString("abc"))?;

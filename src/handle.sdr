@@ -107,10 +107,11 @@ pub def toBool(h: JsHandle): Bool = rawJsToBool(handleRaw(h))
 pub def fromBytes(buf: Bytes): JsHandle = {
   let n = bytesLen(buf);
   let arr: MutArray Char = arrayNew(n, intToChar(0));
-  let i = cell 0;
-  while (@i < n) {
-    arraySet(arr, @i, intToChar(bytesGet(buf, @i) & 255));
-    i <- @i + 1
+  for (i = 0) {
+    if (i < n) {
+      arraySet(arr, i, intToChar(bytesGet(buf, i) & 255));
+      continue(i + 1)
+    } else ()
   };
   JsHandle(rawJsFromBytes(arr))
 }
@@ -148,14 +149,14 @@ pub def objKeys(h: JsHandle): List String = {
   let arr = JsHandle(rawJsObjKeys(handleRaw(h)));
   defer drop(arr);
   let n = arrLen(arr);
-  let out = cell Nil;
-  let i = cell 0;
-  while (@i < n) {
-    let s = withHandle(arrGet(arr, @i), toStr);
-    out <- Cons(s, @out);
-    i <- @i + 1
-  };
-  listRev(@out)
+  let out =
+    for (i = 0, acc: List String = Nil) {
+      if (i < n) {
+        let s = withHandle(arrGet(arr, i), toStr);
+        continue(i + 1, Cons(s, acc))
+      } else acc
+    };
+  listRev(out)
 }
 
 /// Defines a configurable, enumerable accessor property on `obj`.
