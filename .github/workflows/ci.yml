@@ -87,6 +87,7 @@ jobs:
           sidra --version
           z3 --version
           node -v
+          sidra fmt --check
           sidra check
           sidra doc js >/dev/null
           sidra doc js.async >/dev/null
